@@ -1,0 +1,9 @@
+[deps]
+Documenter = "e30172f5-a6a5-5a46-863b-614d45cd2de4"
+RenyiTransferEntropy = "7a4e8c21-9b3f-4e6d-a812-3c5f9e0d41b7"
+
+[sources]
+RenyiTransferEntropy = {path = ".."}
+
+[compat]
+Documenter = "1"

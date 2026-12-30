@@ -1,0 +1,22 @@
+# Julia build & artifacts
+Manifest.toml
+vignettes/Manifest.toml
+docs/Manifest.toml
+*.jl.cov
+*.jl.*.cov
+*.jl.mem
+docs/build/
+docs/src/vignettes/
+vignettes/*.html
+vignettes/*_files/
+vignettes/.quarto/
+
+# Large raw downloaded datasets & regeneratable experiment outputs
+/data/
+experiments/*/results/*_per_target.csv
+experiments/*/results/hub_submissions*/
+
+# OS / editor noise
+.DS_Store
+*.swp
+__pycache__/

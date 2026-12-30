@@ -1,0 +1,139 @@
+---
+title: "2. Seasonal Confounding, Preprocessing & Surrogate Nulls"
+subtitle: "Why naive shuffles fail on seasonal epidemics—and how SeasonalShift, calendar-aligned BlockShuffle, and ConditionalShuffle restore null calibration"
+engine: julia
+---
+
+## The Shared-Seasonality Trap in Infectious Disease Time Series
+
+Almost every respiratory, vector-borne, and enteric pathogen fluctuates on an annual (or biennial) cycle alongside temperature, humidity, rainfall, and school terms. If you test for transfer entropy between an **independent** meteorological series $M_t$ and an **independent** seasonally forced SIR epidemic $I_t$ using a naive IID shuffle or an order-1 Markov bootstrap, the surrogate destroys annual periodicity—making the unshuffled seasonal curve appear vastly more informative about future cases than the null.
+
+Even more subtly, a generic `CircularShift(52)` draws any shift uniformly in `52:(n - 52)`: almost 98% of shifts are **not** multiples of 52 weeks, so `CircularShift` tests a stationary random-phase null rather than a **calendar-aligned seasonal null**.
+
+## Comparing All Seven Surrogate Null Models on Uncoupled Seasonal Series
+
+`simulate_uncoupled_seasonal_sir` constructs an independent 52-week sinusoidal meteorological series $M_t$ and an independent seasonally forced stochastic SIR epidemic $I_t$ whose **true mechanistic coupling is strictly zero** in both directions. `RenyiTransferEntropy.jl` provides seven explicit null generators, each testing a clearly defined hypothesis:
+
+- `IIDShuffle()`: destroys all temporal structure (preserves marginals only).
+- `MarkovBlockBootstrap(1)`: preserves lag-1 Markov transitions and missing masks, **not** annual seasonality.
+- `CircularShift(52)`: preserves stationary autocorrelation, but randomizes calendar phase.
+- `PhaseRandomize()`: preserves the linear power spectrum via direct DFT, while randomizing interior harmonic phases.
+- **`SeasonalShift(52)`**: shifts strictly by integer multiples of 52 weeks (leaving any trailing partial year fixed) — **preserves exact calendar phase alignment!**
+- **`BlockShuffle(52)`**: permutes complete 52-week year blocks while keeping any trailing partial year fixed — **preserves exact calendar phase alignment with many more distinct permutations!**
+- **`ConditionalShuffle()`**: permutes aligned source states strictly within strata of the conditioning state `(Y_past, [Z_past])` — **tests the exact conditional-independence null $Y_{\text{fut}} \perp X_{\text{past}} \mid (Y_{\text{past}}, Z_{\text{past}})$**.
+
+```{julia}
+using Printf
+using Random
+using Statistics
+using RenyiTransferEntropy
+
+sim = simulate_uncoupled_seasonal_sir(nweeks = 520, seed = 42)
+m = sim.covariate
+y = sim.cases
+
+surrogates = [
+    ("IIDShuffle()",            IIDShuffle()),
+    ("MarkovBlockBootstrap(1)", MarkovBlockBootstrap(1)),
+    ("CircularShift(52)",       CircularShift(52)),
+    ("PhaseRandomize()",        PhaseRandomize()),
+    ("SeasonalShift(52)",       SeasonalShift(52)),
+    ("BlockShuffle(52)",        BlockShuffle(52)),
+    ("ConditionalShuffle()",    ConditionalShuffle()),
+]
+
+println("RAW SEASONAL LEVELS (True mechanistic coupling = 0 in BOTH directions):")
+println("Surrogate               |  EffTE(M->I) | p(M->I) |  EffTE(I->M) | p(I->M)")
+println("------------------------+--------------+---------+--------------+--------")
+for (label, surr) in surrogates
+    r = renyi_te(
+        m, y;
+        q = 1.0, h = 2, encoder = QuantileBins(3),
+        surrogate = surr, nboot = 100, bidirectional = true,
+        rng = MersenneTwister(123),
+    )
+    r_rev = renyi_te(
+        y, m;
+        q = 1.0, h = 2, encoder = QuantileBins(3),
+        surrogate = surr, nboot = 100, bidirectional = false,
+        rng = MersenneTwister(456),
+    )
+    @printf("%-23s |     %+8.4f |  %.4f |     %+8.4f |  %.4f\n",
+            label, r.effective_te, r.pvalue, r_rev.effective_te, r_rev.pvalue)
+end
+```
+
+Notice the sharp separation: `IIDShuffle()`, `MarkovBlockBootstrap(1)`, `CircularShift(52)`, and `PhaseRandomize()` all break calendar alignment on raw seasonal levels and flag spurious coupling—whereas **`SeasonalShift(52)`** and **`BlockShuffle(52)`** preserve the exact 52-week calendar phase and immediately recognize that $M$ and $I$ share only seasonality!
+
+## Monte Carlo Calibration: Naive vs. Calendar-Locked & Conditioned Nulls
+
+Let's compare false-positive rates across 16 independent replicates of `simulate_uncoupled_seasonal_sir` (nominal $\alpha = 0.05$):
+
+```{julia}
+n_rep = 16
+fp_raw_iid = 0
+fp_raw_markov = 0
+fp_year_block = 0
+fp_anom_shift = 0
+fp_cond_phase = 0
+
+for rep in 1:n_rep
+    s = simulate_uncoupled_seasonal_sir(nweeks = 416, seed = 1000 + rep)
+    rng = MersenneTwister(2000 + rep)
+
+    r1 = renyi_te(s.covariate, s.cases; q = 1.0, h = 2,
+                  encoder = QuantileBins(3), surrogate = IIDShuffle(), nboot = 60, rng = rng)
+    fp_raw_iid += (r1.pvalue <= 0.05)
+
+    r2 = renyi_te(s.covariate, s.cases; q = 1.0, h = 2,
+                  encoder = QuantileBins(3), surrogate = MarkovBlockBootstrap(1), nboot = 60, rng = rng)
+    fp_raw_markov += (r2.pvalue <= 0.05)
+
+    # Calendar-aligned year-block shuffle on raw seasonal levels
+    r3 = renyi_te(s.covariate, s.cases; q = 1.0, h = 2,
+                  encoder = QuantileBins(3), surrogate = BlockShuffle(52), nboot = 60, rng = rng)
+    fp_year_block += (r3.pvalue <= 0.05)
+
+    # Seasonal anomalies (2 harmonics) + SeasonalShift(52)
+    ma = seasonal_anomaly(s.covariate; period = 52.0, harmonics = 2)
+    ya = seasonal_anomaly(log1p_diff(s.cases); period = 52.0, harmonics = 2)
+    r4 = renyi_te(ma, ya; q = 1.0, h = 2,
+                  encoder = QuantileBins(3), surrogate = SeasonalShift(52), nboot = 60, rng = rng)
+    fp_anom_shift += (r4.pvalue <= 0.05)
+
+    # Growth rates conditioned on 4-bin calendar phase with default ConditionalShuffle()
+    phase = harmonic_phase(length(s.cases); period = 52.0, nbins = 4)
+    r5 = conditional_renyi_te(
+        ma, growth_rate(s.cases), phase;
+        q = 1.0, h = 2,
+        encoder = QuantileBins(3), encoder_z = PreEncoded(),
+        nboot = 60, rng = rng,
+    )
+    fp_cond_phase += (r5.pvalue <= 0.05)
+end
+
+println("Monte Carlo Rejection Rate on Uncoupled Seasonal SIR (α = 0.05, $n_rep replicates):")
+@printf("  1. Raw levels + IIDShuffle             : %2d / %2d (%.0f%%)\n", fp_raw_iid,    n_rep, 100 * fp_raw_iid / n_rep)
+@printf("  2. Raw levels + MarkovBlockBootstrap(1): %2d / %2d (%.0f%%)\n", fp_raw_markov, n_rep, 100 * fp_raw_markov / n_rep)
+@printf("  3. Raw levels + BlockShuffle(52)       : %2d / %2d (%.0f%%)\n", fp_year_block, n_rep, 100 * fp_year_block / n_rep)
+@printf("  4. Seasonal anomaly + SeasonalShift(52): %2d / %2d (%.0f%%)\n", fp_anom_shift, n_rep, 100 * fp_anom_shift / n_rep)
+@printf("  5. Cond on phase + ConditionalShuffle(): %2d / %2d (%.0f%%)\n", fp_cond_phase, n_rep, 100 * fp_cond_phase / n_rep)
+
+@assert fp_year_block < fp_raw_iid
+@assert fp_anom_shift < fp_raw_iid
+@assert fp_cond_phase < fp_raw_iid
+```
+
+## Practical Takeaway
+
+Always match the surrogate null to the scientific question:
+
+- **Shared annual/biennial seasonality:** use **`SeasonalShift(period)`** or calendar-aligned **`BlockShuffle(period)`**, paired with `seasonal_anomaly` or `conditional_renyi_te(..., harmonic_phase(...))`.
+- **Conditional independence or non-Shannon orders ($q \neq 1$):** use **`ConditionalShuffle()`** (now the automatic default in `conditional_renyi_te` and whenever `q != 1` in `renyi_te`; see Vignette 3).
+- **Stationary non-seasonal autocorrelation:** `CircularShift(min_shift)`.
+
+## References
+
+- Dimpfl, T., & Peter, F. J. (2013). Using transfer entropy to measure information flows between financial markets. *Studies in Nonlinear Dynamics & Econometrics*, 17(1), 85–102.
+- Lancaster, G., Iatsenko, D., Pidde, A., Ticcinelli, V., & Stefanovska, A. (2018). Surrogate data for hypothesis testing of physical systems. *Physics Reports*, 748, 1–60. `https://doi.org/10.1016/j.physrep.2018.06.001`
+- Behrendt, S., Dimpfl, T., Peter, F. J., & Zimmermann, D. J. (2019). RTransferEntropy — Quantifying information flow between different time series using effective transfer entropy. *SoftwareX*, 10, 100265.

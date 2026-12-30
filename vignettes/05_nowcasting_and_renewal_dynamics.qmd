@@ -1,0 +1,160 @@
+---
+title: "5. Reporting-Delay Nowcasting, Renewal Priors & Associations.jl"
+subtitle: "Exposure-weighted Mack (1993) triangle MSEP, empirical-Bayes regularized chain-ladder, pipeline throughput calibration, renewal priors, and Associations.jl"
+engine: julia
+---
+
+## Why Delay Nowcasting Matters Before Spatial Transfer Entropy
+
+In real-time epidemic surveillance, recent case counts are **right-truncated**: infections occurring this week may take 1–4 weeks to be tested, reported, and entered into the line list. Feeding raw incomplete counts (`lag = 0`) directly into spatial transfer entropy or an ARX forecaster causes severe downward bias and distorted lag estimates.
+
+`RenyiTransferEntropy.jl` provides four pure-Julia surveillance primitives:
+
+1. **`mack_chain_ladder(C)`**: exact **exposure-weighted Mack (1993)** chain-ladder projection and Mean Squared Error of Prediction (MSEP) from a cumulative reporting-delay triangle `C`, explicitly decomposing **process variance** ($1/\hat{C}_{ik}$) and **parameter variance** ($1/S_k$) plus cross-origin total reserve covariance.
+2. **`regularized_chain_ladder`**: empirical-Bayes log-link-ratio chain-ladder heuristic for sparse subnational surveillance vintages where shrinkage toward a national reporting prior is needed.
+3. **`throughput_adjust`**: bounded pipeline-speed calibration heuristic using recent report arrival rates.
+4. **`renewal_convolve`**: causal generation-time renewal pressure $\Lambda_t = \sum_{s=1}^S w_s I_{t-s}$.
+
+## 1. Exact Exposure-Weighted Mack (1993) Triangle Nowcasting
+
+Consider a cumulative reporting-delay triangle $C$ across 6 onset weeks (rows) and 4 weekly development lags (columns $d = 0, 1, 2, 3$), where unobserved future cells are `NaN`:
+
+```{julia}
+using Printf
+using Random
+using Statistics
+using RenyiTransferEntropy
+
+# Cumulative reporting triangle: rows = onset weeks, cols = dev lags 0, 1, 2, 3
+C = [
+    42.0  118.0  146.0  152.0;
+    38.0  104.0  131.0  137.0;
+    55.0  156.0  194.0  201.0;
+    49.0  133.0  168.0    NaN;
+    61.0  171.0    NaN    NaN;
+    45.0    NaN    NaN    NaN;
+]
+
+mack = mack_chain_ladder(C)
+
+println("Development factors f̂_k : ", round.(mack.step_factors; digits = 4))
+println("Mack variance σ̂_k²      : ", round.(mack.sigma2; digits = 4))
+println("Lag completeness (1/M_d): ", round.(100 .* mack.completeness; digits = 1), "%")
+println("\nRow | Latest | Ultimate | Reserve | Process SD | Param SD | Mack SE | Rel SE")
+println("----+--------+----------+---------+------------+----------+---------+-------")
+for i in 1:size(C, 1)
+    lat = C[i, mack.latest_col[i]]
+    @printf(" %2d | %6.1f |  %7.1f | %7.1f |     %6.2f |   %6.2f |  %6.2f | %5.1f%%\n",
+            i, lat, mack.ultimate[i], mack.reserve[i],
+            sqrt(mack.process_var[i]), sqrt(mack.param_var[i]),
+            mack.se[i], 100 * mack.rel_se[i])
+end
+@printf("\nTotal IBNR reserve = %.1f ± %.2f (Mack Theorem 11 SE including cross-origin covariance)\n",
+        mack.total_reserve, mack.total_se)
+@assert mack.se[6] > mack.se[5] > mack.se[4] > 0.0
+```
+
+Crucially, Mack (1993) satisfies **both** exact scale/unit invariance (multiplying the whole triangle by a constant leaves `rel_se` unchanged) **and** exact exposure-weighted process risk: within the same triangle, an incomplete origin with $100\times$ larger current exposure (`1000` vs. `10` cases at lag 0) has a **$\sqrt{100} = 10\times$ smaller process relative SE**:
+
+```{julia}
+C_exp = [
+    100.0   200.0   240.0;
+    120.0   252.0   297.0;
+     80.0   152.0   184.0;
+     10.0     NaN     NaN; # small target exposure
+   1000.0     NaN     NaN; # 100× larger target exposure at the same lag
+]
+mk_exp = mack_chain_ladder(C_exp)
+proc_rel_small = sqrt(mk_exp.process_var[4]) / mk_exp.ultimate[4]
+proc_rel_large = sqrt(mk_exp.process_var[5]) / mk_exp.ultimate[5]
+@printf("Process relative SE: C=10 -> %.2f%%  vs.  C=1000 -> %.2f%% (ratio = %.2f×, exact √100 = 10.00×)\n",
+        100 * proc_rel_small, 100 * proc_rel_large, proc_rel_small / proc_rel_large)
+@assert isapprox(proc_rel_small / proc_rel_large, 10.0; rtol = 1e-10)
+```
+
+## 2. Sparse Subnational Shrinkage (`regularized_chain_ladder`) & Pipeline Calibration (`throughput_adjust`)
+
+When a small province lacks enough historical pairs for an exposure-weighted triangle, `regularized_chain_ladder` shrinks noisy development ratios toward national factors while reporting an explicit `heuristic_log_sd` (not attributed to Mack 1993), and `throughput_adjust` applies a bounded pipeline-speed correction:
+
+```{julia}
+nat_num = [320.0, 410.0, 438.0, 445.0]
+nat_den = [110.0, 310.0, 405.0, 436.0]
+nat_logs = [
+    [1.02, 1.15, 0.94, 1.18, 1.08],
+    [0.24, 0.31, 0.27, 0.29, 0.25],
+    [0.06, 0.09, 0.08, 0.07, 0.09],
+    [0.01, 0.03, 0.02, 0.02, 0.01],
+]
+nat_reg = regularized_chain_ladder(nat_num, nat_den, nat_logs)
+
+prov_reg = regularized_chain_ladder(
+    [24.0, 29.0, 31.0, 31.0],
+    [7.0,  22.0, 28.5, 30.8],
+    [Float64[], Float64[], Float64[], Float64[]];
+    prior_factors = nat_reg.step_factors,
+    prior_weight = 15.0,
+)
+@printf("Lag-0 completeness: National = %.1f%%, Shrunk Province = %.1f%% (heuristic log-SD = %.3f)\n",
+        100 * nat_reg.completeness[1], 100 * prov_reg.completeness[1], prov_reg.heuristic_log_sd[1])
+
+p0 = nat_reg.completeness[1]
+for (scenario, new_rep) in [("Pipeline slowdown", 85.0), ("Normal throughput", 120.0), ("Catch-up surge", 165.0)]
+    adj = throughput_adjust(p0, new_rep, 120.0; dt_days = 7.0, alpha = 0.55)
+    @printf("  %-18s | ratio=%.2f | p_hat: %.3f -> %.3f\n", scenario, adj.throughput_ratio, p0, adj.p_adj)
+end
+```
+
+## 3. Mechanistic Renewal Priors (`renewal_convolve`)
+
+Replacing a lag-1 random walk with a strictly past-incidence generation-time renewal pressure $\Lambda_t = \sum_{s=1}^S w_s I_{t-s}$ (`Λ[1] = NaN` under `boundary = :renormalize`, or `0.0` under `boundary = :zero_pad`) smooths single-week observation noise while encoding pathogen serial-interval memory:
+
+```{julia}
+rng = MersenneTwister(77)
+true_wave = [12.0 + 95.0 * exp(-0.5 * ((t - 18) / 5.0)^2) for t in 1:35]
+obs_cases = [max(0.0, round(v + sqrt(v) * randn(rng))) for v in true_wave]
+
+Λ = renewal_convolve(obs_cases, [0.50, 0.35, 0.15]; boundary = :renormalize)
+@assert isnan(Λ[1])
+
+rmse_persist = rmse(obs_cases[5:end], obs_cases[4:(end - 1)])
+rmse_renewal = rmse(obs_cases[5:end], Λ[5:end])
+@printf("1-week RMSE: Lag-1 persistence = %.2f  vs.  Renewal convolution Λ_t = %.2f\n",
+        rmse_persist, rmse_renewal)
+```
+
+## 4. Optional Continuous Estimators via the `Associations.jl` Extension
+
+`RenyiTransferEntropy.jl` keeps **zero external runtime dependencies** in its core `Project.toml`, while exposing `Associations` as a Julia weak dependency (`ext/AssociationsExt.jl`). When `Associations.jl` is loaded, `associations_renyi_te` constructs exact gap-preserving aligned embeddings `(X_past, Y_fut, Y_past)` and evaluates `CMIShannon` (`Kraskov`) or `CMIRenyiJizba` (`LeonenkoProzantoSavani(Renyi(; q, base))`) with `RenyiTransferEntropy.jl`'s surrogates.
+
+Without `Associations.jl` loaded, calling `associations_renyi_te` emits a clear guard error:
+
+```{julia}
+try
+    associations_renyi_te(obs_cases, Λ)
+catch err
+    println("Extension guard message:\n  ", sprint(showerror, err))
+end
+```
+
+```julia
+# With Associations.jl installed in your Julia environment:
+using RenyiTransferEntropy
+using Associations
+
+res_knn = associations_renyi_te(
+    x, y;
+    q = 0.5,
+    h = 3,
+    target_lag = 3,
+    method = :knn,       # Kraskov (q=1) / LeonenkoProzantoSavani(Renyi) (q!=1)
+    k_nn = 8,
+    surrogate = CircularShift(14),
+    nboot = 100,
+)
+```
+
+## References
+
+- Mack, T. (1993). Distribution-free calculation of the standard error of chain ladder reserve estimates. *ASTIN Bulletin*, 23(2), 213–225. `https://doi.org/10.2143/AST.23.2.2005092`
+- Cori, A., Ferguson, N. M., Fraser, C., & Cauchemez, S. (2013). A new framework and software to estimate time-varying reproduction numbers during epidemics. *American Journal of Epidemiology*, 178(9), 1505–1512.
+- Haaga, K. A., & Datseris, G. (2023). Associations.jl: A unified Julia ecosystem for quantifying associations in data. *Journal of Open Source Software*.

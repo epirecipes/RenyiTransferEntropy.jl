@@ -1,0 +1,196 @@
+---
+title: "4. Reporting-Lag Screening, Regularized Forecasting & Scoring"
+subtitle: "Lag-aware high-dimensional predictor screening, nonlinear vs. linear extrapolation under surge shifts, and Hub probabilistic scoring rules"
+engine: julia
+---
+
+## Forecasting Under a Fixed Target Reporting Lag ($\delta_Y > 0$)
+
+In real-time hospital and public-health operations (such as the Bristol NHS-EAD challenge, where daily Estimated Avoidable Deaths arrive with a 3-day reporting lag $\delta_Y = 3$), predictors $X_t$ are observed up to forecast origin $t$, while the target $Y$ is only observed up to $t - \delta_Y$.
+
+To align predictor screening directly with the operational forecast equation, `RenyiTransferEntropy.jl` conditions on the **actually available target history** $Y_{t - \delta_Y}^{(k)}$ rather than unavailable $Y_t$:
+
+$$T^R_{X \to Y}(q, h, \delta_Y) = H_q(Y_{t+h} \mid Y_{t-\delta_Y}^{(k)}) - H_q(Y_{t+h} \mid Y_{t-\delta_Y}^{(k)}, X_t^{(l)}).$$
+
+This immediately identifies **gap-bridging operational precursors** that carry forward information spanning the $\delta_Y$-day blind spot.
+
+## High-Dimensional Lag-Aware Screening (`screen_predictors`)
+
+Let's simulate a 12-predictor daily surveillance panel over $T = 500$ days (`1..360` training, `361..500` held-out test featuring a **+35% winter surge shift**), with target reporting lag $\delta_Y = 3$ and forecast horizon $h = 2$:
+
+- `AcuteBeds` (col 1): strong linear precursor ($X_{t-2} \to Y_t$).
+- `ThreshOPEL` (col 2): **nonlinear threshold/hump precursor** (extreme escalation triggers spikes in $Y_{t+2}$, low linear correlation).
+- `CallStack` (col 3): moderate linear precursor with occasional missing values.
+- `ReverseProxy` (col 4): reactive indicator driven *by* $Y$ (high correlation, negative net TE).
+- `Noise1..Noise8` (cols 5–12): autocorrelated distractors sharing a weak seasonal cycle.
+
+```{julia}
+using Printf
+using Random
+using Statistics
+using RenyiTransferEntropy
+
+rng = MersenneTwister(314)
+T = 500
+P = 12
+names = ["AcuteBeds", "ThreshOPEL", "CallStack", "ReverseProxy", ["Noise$k" for k in 1:8]...]
+
+X_raw = zeros(Float64, T, P)
+seas = [0.6 * sin(2π * t / 180.0) for t in 1:T]
+# Surge shift in held-out test period (t > 360)
+surge = [t > 360 ? 1.15 * ((t - 360) / 140.0) : 0.0 for t in 1:T]
+
+for j in 1:P
+    for t in 2:T
+        drift = (j == 1 || j == 3) ? surge[t] : 0.25 * surge[t]
+        X_raw[t, j] = 0.65 * X_raw[t - 1, j] + 0.35 * seas[t] + 0.35 * drift + 0.75 * randn(rng)
+    end
+end
+# Introduce realistic missing records in CallStack (handled strictly causally)
+X_raw[50:53, 3] .= NaN
+X_raw[210:211, 3] .= NaN
+
+# Generate target Y driven by AcuteBeds (linear), ThreshOPEL (nonlinear threshold), and CallStack
+y = zeros(Float64, T)
+for t in 4:T
+    nl_opel = X_raw[t - 2, 2] > 1.0 ? 1.8 * (X_raw[t - 2, 2] - 1.0) : 0.0
+    cs_val = isfinite(X_raw[t - 2, 3]) ? X_raw[t - 2, 3] : 0.0
+    y[t] = 0.45 * y[t - 1] + 0.55 * X_raw[t - 2, 1] + nl_opel + 0.35 * cs_val + 0.45 * randn(rng)
+end
+# ReverseProxy reacts to Y with 1-day lag (confounded non-causal proxy)
+for t in 2:T
+    X_raw[t, 4] = 0.75 * y[t - 1] + 0.35 * randn(rng)
+end
+
+# Strictly causal forward-fill imputation on every column
+X = hcat([causal_ffill_impute(X_raw[:, j]) for j in 1:P]...)
+
+# Split strictly into training (1..360) and held-out surge test (361..500)
+t_split = 360
+δY = 3
+h = 2
+
+rows_q10 = screen_predictors(
+    X[1:t_split, :], y[1:t_split];
+    names = names, q = 1.0, h = h, target_lag = δY,
+    encoder = QuantileBins(3), surrogate = CircularShift(14),
+    nboot = 80, bidirectional = true, sort_by = :effective_te,
+    rng = MersenneTwister(41),
+)
+rows_q20 = screen_predictors(
+    X[1:t_split, :], y[1:t_split];
+    names = names, q = 2.0, h = h, target_lag = δY,
+    encoder = QuantileBins(3), surrogate = CircularShift(14),
+    nboot = 80, bidirectional = false, sort_by = :effective_te,
+    rng = MersenneTwister(42),
+)
+
+println("Top 6 predictors screened on TRAIN ONLY (h=$h, target_lag=$δY, q=1.0):")
+println("Rank | Predictor     |  Eff TE |  p-val | Pearson r |  Net TE")
+println("-----+---------------+---------+--------+-----------+--------")
+for (rk, r) in enumerate(rows_q10[1:6])
+    @printf("  %2d | %-13s | %+7.4f | %.4f |   %+7.3f | %+7.4f\n",
+            rk, r.name, r.effective_te, r.pvalue, r.pearson_r, r.net_effective_te)
+end
+```
+
+Notice how `screen_predictors` surfaces the true leading drivers (`AcuteBeds`, `ThreshOPEL`, `CallStack`) with positive directional net TE, while `ReverseProxy` exhibits negative or weaker net flow when evaluated bidirectionally!
+
+## Linear Extrapolation vs. Nonlinear Forecasters Under a Surge Shift
+
+A key empirical law across our forecasting experiments (Exp 05–06) is: **pair nonlinear RTE screening with regularized linear Ridge extrapolation (`fit_ridge`)**, rather than feeding features into regression trees (`fit_gbm`), which clip at the maximum observed training leaf during out-of-distribution epidemic or hospital surges.
+
+Let's test `build_lagged_design` with `fit_ridge`, `fit_gam_ridge`, and `fit_gbm` on the top-$K=3$ predictors screened strictly on `1..360`:
+
+```{julia}
+top3_rte = [r.index for r in rows_q20[1:3]]
+top3_pear = [r.index for r in sort(rows_q10; by = r -> abs(r.pearson_r), rev = true)[1:3]]
+
+function run_forecaster(cov_cols, model_type::Symbol)
+    Xc = isempty(cov_cols) ? nothing : X[:, cov_cols]
+    Dtr, ytr = build_lagged_design(y, Xc; h = h, target_lag = δY,
+                                   ar_lags = [0, 1, 2], x_lags = [0, 1],
+                                   orig_indices = 1:(t_split - h))
+    Dte, yte = build_lagged_design(y, Xc; h = h, target_lag = δY,
+                                   ar_lags = [0, 1, 2], x_lags = [0, 1],
+                                   orig_indices = t_split:(T - h))
+    # Strictly train-fitted standardization (shown explicitly via zscore_fit_transform)
+    Ztr, Zte, _, _ = zscore_fit_transform(Dtr, Dte)
+
+    yhat = if model_type == :ridge
+        m = fit_ridge(Ztr, ytr; λ = 15.0)
+        predict_ridge(m, Zte)
+    elseif model_type == :gam
+        m = fit_gam_ridge(Ztr, ytr; λ = 25.0)
+        predict_gam_ridge(m, Zte)
+    else
+        m = fit_gbm(Ztr, ytr; n_trees = 100, lr = 0.05, max_depth = 2, rng = MersenneTwister(99))
+        predict_gbm(m, Zte)
+    end
+    return (yte = yte, yhat = yhat, mse = mse(yte, yhat), mae = mae(yte, yhat),
+            tail = tail_mse(yte, yhat; quantile_thresh = 0.90))
+end
+
+configs = [
+    ("AR-only + Ridge",       Int[],     :ridge),
+    ("Pearson K=3 + Ridge",   top3_pear, :ridge),
+    ("RTE(q=2) K=3 + Ridge",  top3_rte,  :ridge),
+    ("RTE(q=2) K=3 + GAM",    top3_rte,  :gam),
+    ("RTE(q=2) K=3 + GBM",    top3_rte,  :gbm),
+]
+
+println("Held-Out Surge Test Performance (days 361..500, h=$h, δY=$δY):")
+println("Configuration         |    MSE |    MAE | Top-10% Tail-MSE")
+println("----------------------+--------+--------+-----------------")
+results = Dict{String, Any}()
+for (label, cols, mtype) in configs
+    res = run_forecaster(cols, mtype)
+    results[label] = res
+    @printf("%-21s | %.4f | %.4f |           %.4f\n", label, res.mse, res.mae, res.tail)
+end
+
+@assert results["RTE(q=2) K=3 + Ridge"].mse < results["AR-only + Ridge"].mse
+@assert results["RTE(q=2) K=3 + Ridge"].tail < results["RTE(q=2) K=3 + GBM"].tail
+```
+
+Look at the top-decile `Tail-MSE`: linear `fit_ridge` on RTE-screened features extrapolates smoothly into the out-of-sample surge, whereas `fit_gbm` suffers upper-tail ceiling clipping!
+
+## Probabilistic Evaluation with Proper Hub Scoring Rules
+
+`RenyiTransferEntropy.jl` includes exact `scoringutils 2.3.0`-verified probabilistic scoring rules matching official infectious-disease Hub leaderboards (`HUB_QUANTILES`, `score_wis`, `score_energy`, `score_presence`, `score_trend`). Let's generate calibrated predictive trajectories from residual uncertainty and score them across all four Hub endpoints:
+
+```{julia}
+res_best = results["RTE(q=2) K=3 + Ridge"]
+# Estimate residual spread from the first third of errors (illustrative predictive ensemble)
+σ_hat = rmse(res_best.yte[1:40], res_best.yhat[1:40])
+n_test = length(res_best.yte)
+M = 200
+rng_s = MersenneTwister(777)
+
+# Draw M = 200 predictive trajectories over the test horizon
+S_traj = [res_best.yhat[t] + σ_hat * randn(rng_s) for _ in 1:M, t in 1:n_test]
+
+# 1. Weighted Interval Score (WIS) & interval coverage across all test points
+wis_list = [score_wis(S_traj[:, t], res_best.yte[t]) for t in 1:n_test]
+mean_wis = mean(w.wis for w in wis_list)
+cov50 = mean(w.cov50 for w in wis_list)
+cov95 = mean(w.cov95 for w in wis_list)
+
+# 2. Multivariate Energy Score on a 5-day forecast block
+es_block = score_energy(S_traj[:, 1:5], res_best.yte[1:5])
+
+# 3. Binary presence score (threshold >= 1.0) & ordinal 3-class trend score
+pres = score_presence(max.(0.0, S_traj[:, end]), max(0.0, res_best.yte[end]))
+trnd = score_trend(max.(0.0, S_traj[:, end]), max.(0.0, S_traj[:, end - 3]),
+                   max(0.0, res_best.yte[end]), max(0.0, res_best.yte[end - 3]))
+
+@printf("WIS = %.4f (50%% cov = %.1f%%, 95%% cov = %.1f%%)\n", mean_wis, 100 * cov50, 100 * cov95)
+@printf("5-day Trajectory Energy Score = %.4f\n", es_block)
+@printf("Presence Brier = %.4f (p=%.3f) | Trend RPS = %.4f (class=%d)\n",
+        pres.brier_score, pres.prob, trnd.rps, trnd.obs_class)
+```
+
+## References
+
+- Bracher, J., Ray, E. L., Gneiting, T., & Reich, N. G. (2021). Evaluating epidemic forecasts in an interval format. *PLOS Computational Biology*, 17(2), e1008618. `https://doi.org/10.1371/journal.pcbi.1008618`
+- Gneiting, T., & Raftery, A. E. (2007). Strictly proper scoring rules, prediction, and estimation. *Journal of the American Statistical Association*, 102(477), 359–378.

@@ -1,0 +1,192 @@
+---
+title: "1. Rényi Transfer Entropy Basics & the q-Spectrum"
+subtitle: "Escort-distribution tail weighting, discretization encoders, and lag scanning in RenyiTransferEntropy.jl"
+engine: julia
+---
+
+## Why Rényi Transfer Entropy for Infectious Diseases?
+
+Standard **Shannon Transfer Entropy** ($q = 1$) measures how much knowing the past of a source series $X$ reduces uncertainty about the future of a target series $Y$ beyond $Y$'s own past:
+
+$$T^{S}_{X \to Y}(h) = H(Y_{t+h} \mid Y_t^{(k)}) - H(Y_{t+h} \mid Y_t^{(k)}, X_t^{(l)}).$$
+
+In infectious disease surveillance, however, the most consequential events often sit in the **distribution tails**: sudden importation bursts, climate anomalies crossing a transmission threshold, or abrupt hospital surges. **Rényi Transfer Entropy (RTE)** of order $q > 0$ (Jizba, Kleinert & Shefaat 2012) replaces Shannon entropy with Rényi entropy $H_q(P) = \frac{1}{1-q}\log_2 \sum_i p_i^q$, equivalently reweighting states through the **escort distribution** $\phi_q(i) = p_i^q / \sum_j p_j^q$:
+
+- **$q < 1$ (e.g., $q = 0.5$):** amplifies rare, extreme tail states (outbreak onset, threshold forcing, re-introductions).
+- **$q = 1$ (Shannon limit):** weights states proportionally to their probability.
+- **$q > 1$ (e.g., $q = 1.5, 2.0$):** emphasizes high-probability core/bulk transitions and suppresses finite-sample outlier variance.
+
+Because finite-sample plug-in transfer entropy carries positive bias even for independent series, `RenyiTransferEntropy.jl` reports **Effective Rényi Transfer Entropy**:
+
+$$\mathrm{eTE}_q(X \to Y) = T^R_q(X \to Y) - \overline{T}^{R,\text{surr}}_q(X^{\text{surr}} \to Y),$$
+
+together with surrogate $z$-scores, empirical $p$-values, and optional bidirectional **net effective flow** $\mathrm{Net} = \mathrm{eTE}(X \to Y) - \mathrm{eTE}(Y \to X)$. Note that unlike Shannon TE, raw Rényi TE for $q \ne 1$ can occasionally be negative when conditioning shifts probability mass away from rare tail states—`TEResult.negative_warning` flags this automatically.
+
+## First Example: Nonlinear Climate Forcing in a Stochastic TSIR Epidemic
+
+We start with `simulate_forced_tsir`, which generates a stochastic discrete-time epidemic whose transmission rate responds nonlinearly (a hump-shaped thermal optimum, `forcing = :hump`) to a weakly autocorrelated meteorological anomaly `M` at an exact biological lag of `4` weeks. Linear correlation struggles with symmetric quadratic humps, whereas RTE detects nonlinear dependence cleanly.
+
+```{julia}
+using Printf
+using Random
+using Statistics
+using RenyiTransferEntropy
+
+sim = simulate_forced_tsir(nweeks = 520, lag = 4, forcing = :hump, strength = 0.55, seed = 42)
+x = sim.covariate
+y = growth_rate(sim.cases) # log(I_t + 1) - log(I_{t-1} + 1)
+
+# Lag-4 linear Pearson correlation misses the symmetric hump-shaped optimum
+r_lin = cor(x[1:(end - 4)], y[5:end])
+@printf("Lag-4 Pearson correlation r(M_{t-4}, Δlog I_t) = %+.4f\n", r_lin)
+
+# Bidirectional Shannon TE (q = 1.0) at h = 4 with CircularShift surrogates
+rng = MersenneTwister(101)
+res = renyi_te(
+    x, y;
+    q = 1.0,
+    h = 4,
+    encoder = QuantileBins(3),
+    surrogate = CircularShift(14),
+    nboot = 120,
+    bidirectional = true,
+    rng = rng,
+)
+println(res)
+@assert res.pvalue < 0.05 && res.net_effective_te > 0.0
+```
+
+Even though the lag-4 linear correlation is near zero, `renyi_te` recovers strong, statistically significant forward flow $M \to \Delta \log I$ (`net_effective_te > 0`) while the reverse direction $I \to M$ remains consistent with noise.
+
+## Scanning the Rényi $q$-Spectrum: Threshold Tail vs. Bulk Forcing
+
+To see how $q < 1$ sharpens extreme-event triggers, compare a **threshold tail-forced** epidemic (`forcing = :threshold_tail`, where forcing fires only when $M_{t-4} > 1.45$) across $q \in [0.25, 2.0]$ using `scan_q`:
+
+```{julia}
+sim_tail = simulate_forced_tsir(nweeks = 520, lag = 4, forcing = :threshold_tail, strength = 0.65, seed = 7)
+xt = sim_tail.covariate
+yt = growth_rate(sim_tail.cases)
+
+qs = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0]
+q_scan = scan_q(
+    xt, yt;
+    qs = qs,
+    h = 4,
+    encoder = QuantileBins([0.10, 0.90]), # tail-focused 3-state encoding
+    surrogate = CircularShift(14),
+    nboot = 100,
+    rng = MersenneTwister(202),
+)
+
+println("  q    |   Raw TE |   Eff TE |   z-score | p-value | NegWarn")
+println("-------+----------+----------+-----------+---------+--------")
+for r in q_scan
+    @printf(" %5.2f | %8.4f | %8.4f | %9.2f |  %.4f | %s\n",
+            r.q, r.te, r.effective_te, r.zscore, r.pvalue, r.negative_warning)
+end
+```
+
+Notice two practical lessons of the $q$-spectrum:
+
+1. **Raw & effective RTE magnitudes increase for $q < 1$** on tail-triggered forcing because the escort weights accentuate transitions entering the top decile.
+2. **Finite-sample variance also grows as $q \to 0$**, so $z$-scores often peak around $q \in [0.5, 1.0]$ on moderate sample sizes ($N \approx 300\text{--}500$), whereas $q \in [1.5, 2.0]$ stabilizes estimates on noisy high-dimensional operational predictors (see Vignette 4).
+
+## Recovering the True Biological Lag with `scan_lag` and `scan_qh`
+
+When the causal delay between an environmental driver and epidemic response is unknown, `scan_lag` and `scan_qh` map out the full $(q, h)$ profile:
+
+```{julia}
+lag_scan = scan_lag(
+    x, y;
+    hs = 1:8,
+    q = 1.0,
+    encoder = QuantileBins(3),
+    surrogate = CircularShift(14),
+    nboot = 80,
+    rng = MersenneTwister(303),
+)
+
+println(" Lag h |   Eff TE |   z-score | p-value")
+println("-------+----------+-----------+--------")
+for r in lag_scan
+    marker = r.h == sim.true_lag ? "  <-- true lag" : ""
+    @printf("   %2d  | %8.4f | %9.2f |  %.4f%s\n",
+            r.h, r.effective_te, r.zscore, r.pvalue, marker)
+end
+
+best_idx = argmax([r.effective_te for r in lag_scan])
+println("\nPeak effective TE recovered at lag h = ", lag_scan[best_idx].h)
+@assert lag_scan[best_idx].h == sim.true_lag
+```
+
+We can also compute a 2D `QHProfile` surface across both orders and lags in one call:
+
+```{julia}
+prof = scan_qh(
+    x, y;
+    qs = [0.5, 1.0, 2.0],
+    hs = 2:6,
+    encoder = QuantileBins(3),
+    surrogate = CircularShift(14),
+    nboot = 60,
+    rng = MersenneTwister(404),
+)
+
+println("Effective TE surface (rows = q ∈ $(prof.qs), cols = h ∈ $(prof.hs)):")
+for (iq, q) in enumerate(prof.qs)
+    row_str = join([@sprintf("%+.4f", prof.effective_te[iq, ih]) for ih in eachindex(prof.hs)], "  ")
+    @printf("  q = %.1f : %s\n", q, row_str)
+end
+```
+
+## Choosing an Encoder for Epidemiological Data
+
+`RenyiTransferEntropy.jl` ships with five lightweight encoders tailored to real surveillance series:
+
+| Encoder | Best Use Case | States |
+|---|---|---|
+| `QuantileBins(3)` | Balanced general-purpose continuous series (anomalies, growth rates) | 3 equiprobable bins |
+| `QuantileBins([0.05, 0.95])` | Extreme tail-vs-bulk contrast (`RTransferEntropy` convention) | 3 tail-focused bins |
+| `HurdleBins(2)` | Zero-inflated case counts with fadeouts (`0` gets its own state `1`, positives split into 2 quantile bins) | 3 states |
+| `UniformBins(3)` | Bounded indices with meaningful fixed intervals | 3 equal-width bins |
+| `OrdinalPattern(3, 1)` | Rank-order dynamics invariant to monotone transforms (Bandt–Pompe) | up to $3! = 6$ states |
+
+Let's compare encoders on a zero-inflated two-patch outbreak (`simulate_two_patch_epidemic`):
+
+```{julia}
+tp = simulate_two_patch_epidemic(ndays = 300, lag = 5, coupling = 0.14, seed = 19)
+encoders = [
+    ("QuantileBins(3)", QuantileBins(3)),
+    ("HurdleBins(2)",   HurdleBins(2)),
+    ("UniformBins(3)",  UniformBins(3)),
+    ("OrdinalPattern(3)", OrdinalPattern(3, 1)),
+]
+
+println("Encoder             |   Eff TE |   z-score | p-value | Net Flow")
+println("--------------------+----------+-----------+---------+---------")
+for (label, enc) in encoders
+    r = renyi_te(
+        tp.patchA, tp.patchB;
+        q = 1.0, h = 5, encoder = enc,
+        surrogate = CircularShift(14), nboot = 80,
+        bidirectional = true, rng = MersenneTwister(505),
+    )
+    @printf("%-19s | %8.4f | %9.2f |  %.4f | %+8.4f\n",
+            label, r.effective_te, r.zscore, r.pvalue, r.net_effective_te)
+end
+```
+
+```julia
+# Optional visualization with Plots.jl:
+using Plots
+heatmap(prof.hs, prof.qs, prof.effective_te;
+        xlabel = "Lag h (weeks)", ylabel = "Rényi order q",
+        title = "Effective Rényi TE Surface (TSIR Hump Forcing)")
+```
+
+## References
+
+- Schreiber, T. (2000). Measuring information transfer. *Physical Review Letters*, 85(2), 461–464. `https://doi.org/10.1103/PhysRevLett.85.461`
+- Jizba, P., Kleinert, H., & Shefaat, M. (2012). Rényi's information transfer between financial time series. *Physica A*, 391(10), 2971–2989. `https://doi.org/10.1016/j.physa.2011.12.064`
+- Marschinski, R., & Kantz, H. (2002). Analysing the information flow between financial time series. *European Physical Journal B*, 30(2), 275–281. `https://doi.org/10.1140/epjb/e2002-00379-2`
+- Bandt, C., & Pompe, B. (2002). Permutation entropy: A natural complexity measure for time series. *Physical Review Letters*, 88(17), 174102. `https://doi.org/10.1103/PhysRevLett.88.174102`
