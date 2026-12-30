@@ -728,14 +728,15 @@ end
 # -------------------------------------------------------------------------
 """
     te_uncertainty(x, y; z=nothing, q=1.0, k=1, l=1, h=1, target_lag=0, τx=1, τy=1, m=1, τz=1,
-                   base=2.0, encoder=QuantileBins(3), encoder_y=encoder, encoder_z=encoder,
-                   method=BlockBayesianBootstrap(52), interval=:auto, level=0.95,
-                   n_draws=400, bidirectional=true, rng=Random.default_rng()) -> TEUncertaintyResult
+                   base=2.0, estimator=:jizba, encoder=QuantileBins(3), encoder_y=encoder,
+                   encoder_z=encoder, method=BlockBayesianBootstrap(52), interval=:auto,
+                   level=0.95, n_draws=400, bidirectional=true, rng=Random.default_rng())
+        -> TEUncertaintyResult
 
 Compute nonparametric uncertainty bounds, standard error, bias estimate, and coherent
-directional probability `P(T^R_{X→Y}(q) > T^R_{Y→X}(q))` for discrete Rényi (or Conditional
-Rényi when `z !== nothing`) Transfer Entropy using aligned seasonal block resampling
-(`BlockBayesianBootstrap` or `SeasonBlockBootstrap`).
+directional probability `P(T_{X→Y}(q) > T_{Y→X}(q))` for discrete Rényi (`estimator=:jizba`)
+or **Arimoto–Rényi** (`estimator=:arimoto`) Transfer Entropy using aligned seasonal block
+resampling (`BlockBayesianBootstrap` or `SeasonBlockBootstrap`).
 
 - `interval = :auto` selects bias-corrected `:pivotal` intervals across all discrete Rényi orders
   (Exp 17 showed `:pivotal` achieves 86%–93% coverage across `q = 0.5, 1.0, 2.0`, outperforming
@@ -756,6 +757,7 @@ function te_uncertainty(
     m::Int=1,
     τz::Int=1,
     base::Real=2.0,
+    estimator::Symbol=:jizba,
     encoder::AbstractEncoder=QuantileBins(3),
     encoder_y::AbstractEncoder=encoder,
     encoder_z::AbstractEncoder=encoder,
@@ -773,6 +775,8 @@ function te_uncertainty(
     n_draws >= 10 || throw(ArgumentError("n_draws must be >= 10 (got $n_draws)."))
     interval in (:auto, :percentile, :pivotal) ||
         throw(ArgumentError("interval must be :auto, :percentile, or :pivotal (got $interval)."))
+    estimator in (:jizba, :arimoto) ||
+        throw(ArgumentError("estimator must be :jizba or :arimoto (got $estimator)."))
 
     sx = encode(encoder, x)
     sy = encode(encoder_y, y)
@@ -784,14 +788,32 @@ function te_uncertainty(
         sx, sy; k=k, l=l, h=h, target_lag=target_lag, τx=τx, τy=τy, sz=sz, m=m, τz=τz,
     )
     neff = length(yfut)
-    te_hat = neff == 0 ? NaN : weighted_renyi_te(
-        sx, sy, ones(Float64, T); q=qf, k=k, l=l, h=h, target_lag=target_lag,
-        τx=τx, τy=τy, sz=sz, m=m, τz=τz, base=bf,
-    )
-    rev_te = (bidirectional && neff > 0) ? weighted_renyi_te(
-        sy, sx, ones(Float64, T); q=qf, k=k, l=l, h=h, target_lag=target_lag,
-        τx=τy, τy=τx, sz=sz, m=m, τz=τz, base=bf,
-    ) : NaN
+    te_hat = if neff == 0
+        NaN
+    elseif estimator === :arimoto
+        weighted_arimoto_te(
+            sx, sy, ones(Float64, T); q=qf, k=k, l=l, h=h, target_lag=target_lag,
+            τx=τx, τy=τy, sz=sz, m=m, τz=τz, base=bf,
+        )
+    else
+        weighted_renyi_te(
+            sx, sy, ones(Float64, T); q=qf, k=k, l=l, h=h, target_lag=target_lag,
+            τx=τx, τy=τy, sz=sz, m=m, τz=τz, base=bf,
+        )
+    end
+    rev_te = if bidirectional && neff > 0
+        estimator === :arimoto ?
+            weighted_arimoto_te(
+                sy, sx, ones(Float64, T); q=qf, k=k, l=l, h=h, target_lag=target_lag,
+                τx=τy, τy=τx, sz=sz, m=m, τz=τz, base=bf,
+            ) :
+            weighted_renyi_te(
+                sy, sx, ones(Float64, T); q=qf, k=k, l=l, h=h, target_lag=target_lag,
+                τx=τy, τy=τx, sz=sz, m=m, τz=τz, base=bf,
+            )
+    else
+        NaN
+    end
 
     nblk, block_of_t = _make_time_blocks(T, method.block_len)
     draws = fill(NaN, n_draws)
@@ -828,21 +850,29 @@ function te_uncertainty(
         if neff > 0
             @inbounds for i in 1:neff; w_al[i] = w_time[valid_t[i]]; end
             if sum(w_al) > 0.0
-                h1 = _weighted_joint_entropy_cols(ny_cols,  w_al, qf, bf)
-                h2 = _weighted_joint_entropy_cols(y_cols,   w_al, qf, bf)
-                h3 = _weighted_joint_entropy_cols(nyx_cols, w_al, qf, bf)
-                h4 = _weighted_joint_entropy_cols(yx_cols,  w_al, qf, bf)
-                draws[s] = (h1 - h2) - (h3 - h4)
+                if estimator === :arimoto
+                    draws[s], _, _, _ = _arimoto_te_from_cols(yfut, ypast, xpast, zpast, w_al, qf, bf)
+                else
+                    h1 = _weighted_joint_entropy_cols(ny_cols,  w_al, qf, bf)
+                    h2 = _weighted_joint_entropy_cols(y_cols,   w_al, qf, bf)
+                    h3 = _weighted_joint_entropy_cols(nyx_cols, w_al, qf, bf)
+                    h4 = _weighted_joint_entropy_cols(yx_cols,  w_al, qf, bf)
+                    draws[s] = (h1 - h2) - (h3 - h4)
+                end
             end
         end
         if bidirectional && r_neff > 0 && isfinite(draws[s])
             @inbounds for i in 1:r_neff; rw_al[i] = w_time[rvalid_t[i]]; end
             if sum(rw_al) > 0.0
-                rh1 = _weighted_joint_entropy_cols(rny_cols,  rw_al, qf, bf)
-                rh2 = _weighted_joint_entropy_cols(ry_cols,   rw_al, qf, bf)
-                rh3 = _weighted_joint_entropy_cols(rnyx_cols, rw_al, qf, bf)
-                rh4 = _weighted_joint_entropy_cols(ryx_cols,  rw_al, qf, bf)
-                r_s = (rh1 - rh2) - (rh3 - rh4)
+                r_s = if estimator === :arimoto
+                    _arimoto_te_from_cols(ryfut, rypast, rxpast, rzpast, rw_al, qf, bf)[1]
+                else
+                    rh1 = _weighted_joint_entropy_cols(rny_cols,  rw_al, qf, bf)
+                    rh2 = _weighted_joint_entropy_cols(ry_cols,   rw_al, qf, bf)
+                    rh3 = _weighted_joint_entropy_cols(rnyx_cols, rw_al, qf, bf)
+                    rh4 = _weighted_joint_entropy_cols(ryx_cols,  rw_al, qf, bf)
+                    (rh1 - rh2) - (rh3 - rh4)
+                end
                 net_draws[s] = draws[s] - r_s
             end
         end

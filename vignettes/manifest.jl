@@ -1,5 +1,5 @@
 #!/usr/bin/env julia
-# Single-source manifest for the RenyiTransferEntropy.jl 4-part, 14-vignette curriculum.
+# Single-source manifest for the RenyiTransferEntropy.jl 4-part, 15-vignette curriculum.
 # Running `julia vignettes/manifest.jl` validates file presence and regenerates
 # `vignettes/index.qmd` (and `docs/src/vignettes.md` when docs/src/ exists).
 
@@ -145,6 +145,13 @@ const VIGNETTE_PARTS = [
                 "`fit_bct`, `bct_log_marginal_likelihood`, `bct_te_uncertainty` (Coupled Single-Tree variable-memory BCT, surrogate-free `log_bf10` & `pip`), `block_bca_interval`, pivotal vs. BCa geometry, and ~1–11 ULP parity vs. CRAN `BCT 1.3`",
                 "1, 3, 8, 9, 13",
             ),
+            VignetteEntry(
+                15,
+                "15_arimoto_thresholds_and_directional",
+                "Arimoto–Rényi TE, Threshold Profiles, Directional Sign & Spherical Value",
+                "`arimoto_conditional_entropy`, `arimoto_te` (exact zero under CI ∀ q > 0), `exceedance_te`, `threshold_profile`, `stepdown_maxt`, `SeasonalAnomalyShift`, `mid_pit`, `hac_wald_stat`, `directional_te`, `score_spherical`, `arimoto_spherical_bridge`, and 0–8 ULP parity vs. R `arte`",
+                "1, 2, 8, 9, 13",
+            ),
         ],
     ),
 ]
@@ -160,6 +167,7 @@ const MATURITY_TABLE = """
 | Forecasting, Nowcasting & Proper Scoring (`screen_predictors`, `fit_ridge`, `fit_gam_ridge`, `fit_gbm`, `mack_chain_ladder`, `regularized_chain_ladder`, `throughput_adjust`, `renewal_convolve`, `score_wis`, `score_energy`) | 4–7 | Strictly causal lag-aligned design builders, exposure-weighted Mack (1993) triangle MSEP, and Hub probabilistic scoring rules |
 | Nonparametric Uncertainty & Bayesian Edge PIPs (`BlockBayesianBootstrap`, `SeasonBlockBootstrap`, `te_uncertainty`, `gcopula_te_uncertainty`, `block_bca_interval`, `pairwise_te_uncertainty`, `uncertainty_screen_predictors`) | 13–14 | Pure-stdlib coherent seasonal block bootstrap, auto-pivotal CIs for discrete TE, `Block-BCa` for `GCop`, Ince (2017) digamma bias, Bartlett \$N_{\\text{eff}}\$ Fisher-\$z\$ & BIC edge PIPs; verified to ~1–16 ULP vs. CRAN `RTransferEntropy`/`infotheo`/`boot` |
 | Exact Bayesian Context Trees (`fit_bct`, `bct_log_marginal_likelihood`, `bct_te_uncertainty`, `BCTModel`, `BCTTEResult`) | 14 | Pure-stdlib exact KT/CTW variable-memory context trees matching CRAN `BCT 1.3` to ~1–11 ULP, plus Coupled Single-Tree BCT TE with exact surrogate-free `log_bf10`/`pip` and spike-and-slab posterior intervals |
+| Arimoto–Rényi TE, Threshold Profiles, Directional Sign & Spherical Bridge (`arimoto_te`, `exceedance_te`, `threshold_profile`, `directional_te`, `stepdown_maxt`, `SeasonalAnomalyShift`, `score_spherical`, `arimoto_spherical_bridge`) | 15 | Pure-stdlib Arimoto conditional Rényi TE (strictly ≥ 0 and 0 iff conditionally independent ∀ \$q > 0\$), exceedance ladders with family-wise step-down max-T, signed mid-PIT HAC Wald companion, and order-2 spherical Bayes-risk bridge; verified to 0.0–8.0 ULP vs. R `arte` |
 | Optional `Associations.jl` Extension (`associations_renyi_te`) | 5 | Zero-cost weak-dependency extension (`ext/AssociationsExt.jl`) bridging gap-preserving continuous \$k\$-NN and binning CMI estimators |
 
 ## Which Estimator or Conditioning Strategy Should I Use?

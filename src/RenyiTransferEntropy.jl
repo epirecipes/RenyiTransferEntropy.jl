@@ -7,16 +7,21 @@ using Statistics
 
 export AbstractEncoder, QuantileBins, UniformBins, HurdleBins, OrdinalPattern, PreEncoded
 export AbstractSurrogate, IIDShuffle, ConditionalShuffle, MarkovBlockBootstrap
-export CircularShift, SeasonalShift, BlockShuffle, PhaseRandomize
+export CircularShift, SeasonalShift, SeasonalAnomalyShift, BlockShuffle, PhaseRandomize
 export AbstractBootstrap, SeasonBlockBootstrap, BlockBayesianBootstrap
 export TEResult, QHProfile, ScreeningRow, PairwiseTEResult
 export TEUncertaintyResult, GCopulaUncertaintyResult, PairwiseUncertaintyResult
 export BCTNode, BCTModel, BCTTEResult
+export ThresholdProfileResult, DirectionalTEResult
 
 export encode, fit_edges, apply_edges
 export renyi_entropy, weighted_renyi_entropy, raw_renyi_te, raw_conditional_renyi_te
 export weighted_renyi_te, weighted_gcopula_te
 export renyi_te, conditional_renyi_te, dewaved_renyi_te, gcopula_conditional_te, associations_renyi_te
+export arimoto_conditional_entropy, arimoto_te_from_pmf, raw_arimoto_te, weighted_arimoto_te, arimoto_te
+export exceedance_te, threshold_profile, stepdown_maxt
+export mid_pit, hac_wald_stat, directional_te
+export score_spherical, score_brier_pmf, arimoto_spherical_bridge
 export bartlett_ess_ratio, gcopula_bias, block_bca_interval
 export te_uncertainty, gcopula_te_uncertainty, pairwise_te_uncertainty, uncertainty_screen_predictors
 export fit_bct, bct_log_marginal_likelihood, bct_te_uncertainty
@@ -39,6 +44,7 @@ include("preprocessing.jl")
 include("transfer_entropy.jl")
 include("uncertainty.jl")
 include("bct.jl")
+include("arimoto.jl")
 include("scanning.jl")
 include("forecasting.jl")
 include("nowcasting.jl")

@@ -350,4 +350,5 @@ using RenyiTransferEntropy
 
     include("test_uncertainty.jl")
     include("test_r_reference_parity.jl")
+    include("test_arimoto.jl")
 end

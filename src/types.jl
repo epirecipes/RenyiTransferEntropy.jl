@@ -153,6 +153,25 @@ struct SeasonalShift <: AbstractSurrogate
 end
 
 """
+    SeasonalAnomalyShift(period::Int=52; min_shift::Int=1)
+
+Seasonal-anomaly circular-shift surrogate (ported from `arte`'s `surrogate = "anomaly"`,
+CLAIM-042): decomposes the continuous source series into per-season mean `μ_s`, per-season
+SD `σ_s`, and standardized anomalies `a_t = (x_t - μ_s) / σ_s`, circularly shifts the
+anomalies by a random offset in `[min_shift, N - min_shift]` (preserving inter-step
+anomaly autocorrelation!), and reconstructs `μ_s + σ_s * a_{shift(t)}`.
+"""
+struct SeasonalAnomalyShift <: AbstractSurrogate
+    period::Int
+    min_shift::Int
+    function SeasonalAnomalyShift(period::Int=52; min_shift::Int=1)
+        period >= 2 || throw(ArgumentError("period must be >= 2."))
+        min_shift >= 1 || throw(ArgumentError("min_shift must be >= 1."))
+        new(period, min_shift)
+    end
+end
+
+"""
     BlockShuffle(block_len::Int=7)
 
 Permutes contiguous complete blocks of length `block_len` while keeping any trailing

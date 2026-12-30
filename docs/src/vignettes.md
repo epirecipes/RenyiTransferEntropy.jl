@@ -1,6 +1,6 @@
 # Vignettes
 
-The vignettes are 14 executable Quarto documents (Julia engine) in the `vignettes/` directory of the repository, organized into four parts. Run from the repository root:
+The vignettes are 15 executable Quarto documents (Julia engine) in the `vignettes/` directory of the repository, organized into four parts. Run from the repository root:
 
 ```sh
 julia --project=vignettes -e 'using Pkg; Pkg.develop(path="."); Pkg.instantiate()'
@@ -48,6 +48,7 @@ Five figure-rich visual case studies built on Project Tycho Level 2 (Zenodo 10.5
 | 12 | [Project Tycho 12-City × 4-Pathogen Panel: Seasonal Falsification, Graphs.jl & Rényi Synthesis](vignettes/12_tycho_multipathogen_falsification.html) *(Builds on: 2, 3, 4, 8, 9, 10, 11)* | 12 US cities × 4 concurrent diseases (1920–1945): `Graphs.jl` seasonal falsification cliff (IIDShuffle 12/12 collapsed by CondPhase q=0.5 & BlockShuffle(52)), 12-city spatial positive control, forecasting falsification, and 5-panel Rényi vs. Shannon guide |
 | 13 | [Nonparametric Uncertainty Bounds, Directional Probabilities & R Reference Parity](vignettes/13_nonparametric_uncertainty_and_reference_parity.html) *(Builds on: 1, 3, 4, 8, 9)* | `BlockBayesianBootstrap`, `SeasonBlockBootstrap`, `te_uncertainty` (auto bias-corrected pivotal CIs), `gcopula_te_uncertainty` (`bartlett_ess_ratio`, Ince 2017 `gcopula_bias`, Fisher-z, `ci_bca`, BIC `pip`), `pairwise_te_uncertainty`, `uncertainty_screen_predictors`, and ~1–16 ULP parity vs. CRAN `RTransferEntropy`, `infotheo` & `boot` |
 | 14 | [Bayesian Context Trees (BCT) & Block-BCa Uncertainty Intervals](vignettes/14_bayesian_context_trees_and_bca.html) *(Builds on: 1, 3, 8, 9, 13)* | `fit_bct`, `bct_log_marginal_likelihood`, `bct_te_uncertainty` (Coupled Single-Tree variable-memory BCT, surrogate-free `log_bf10` & `pip`), `block_bca_interval`, pivotal vs. BCa geometry, and ~1–11 ULP parity vs. CRAN `BCT 1.3` |
+| 15 | [Arimoto–Rényi TE, Threshold Profiles, Directional Sign & Spherical Value](vignettes/15_arimoto_thresholds_and_directional.html) *(Builds on: 1, 2, 8, 9, 13)* | `arimoto_conditional_entropy`, `arimoto_te` (exact zero under CI ∀ q > 0), `exceedance_te`, `threshold_profile`, `stepdown_maxt`, `SeasonalAnomalyShift`, `mid_pit`, `hac_wald_stat`, `directional_te`, `score_spherical`, `arimoto_spherical_bridge`, and 0–8 ULP parity vs. R `arte` |
 
 
 ## Scope & Feature Maturity
@@ -60,6 +61,7 @@ Five figure-rich visual case studies built on Project Tycho Level 2 (Zenodo 10.5
 | Forecasting, Nowcasting & Proper Scoring (`screen_predictors`, `fit_ridge`, `fit_gam_ridge`, `fit_gbm`, `mack_chain_ladder`, `regularized_chain_ladder`, `throughput_adjust`, `renewal_convolve`, `score_wis`, `score_energy`) | 4–7 | Strictly causal lag-aligned design builders, exposure-weighted Mack (1993) triangle MSEP, and Hub probabilistic scoring rules |
 | Nonparametric Uncertainty & Bayesian Edge PIPs (`BlockBayesianBootstrap`, `SeasonBlockBootstrap`, `te_uncertainty`, `gcopula_te_uncertainty`, `block_bca_interval`, `pairwise_te_uncertainty`, `uncertainty_screen_predictors`) | 13–14 | Pure-stdlib coherent seasonal block bootstrap, auto-pivotal CIs for discrete TE, `Block-BCa` for `GCop`, Ince (2017) digamma bias, Bartlett $N_{\text{eff}}$ Fisher-$z$ & BIC edge PIPs; verified to ~1–16 ULP vs. CRAN `RTransferEntropy`/`infotheo`/`boot` |
 | Exact Bayesian Context Trees (`fit_bct`, `bct_log_marginal_likelihood`, `bct_te_uncertainty`, `BCTModel`, `BCTTEResult`) | 14 | Pure-stdlib exact KT/CTW variable-memory context trees matching CRAN `BCT 1.3` to ~1–11 ULP, plus Coupled Single-Tree BCT TE with exact surrogate-free `log_bf10`/`pip` and spike-and-slab posterior intervals |
+| Arimoto–Rényi TE, Threshold Profiles, Directional Sign & Spherical Bridge (`arimoto_te`, `exceedance_te`, `threshold_profile`, `directional_te`, `stepdown_maxt`, `SeasonalAnomalyShift`, `score_spherical`, `arimoto_spherical_bridge`) | 15 | Pure-stdlib Arimoto conditional Rényi TE (strictly ≥ 0 and 0 iff conditionally independent ∀ $q > 0$), exceedance ladders with family-wise step-down max-T, signed mid-PIT HAC Wald companion, and order-2 spherical Bayes-risk bridge; verified to 0.0–8.0 ULP vs. R `arte` |
 | Optional `Associations.jl` Extension (`associations_renyi_te`) | 5 | Zero-cost weak-dependency extension (`ext/AssociationsExt.jl`) bridging gap-preserving continuous $k$-NN and binning CMI estimators |
 
 ## Which Estimator or Conditioning Strategy Should I Use?

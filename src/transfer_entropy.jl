@@ -302,9 +302,9 @@ function _run_surrogates(
     base::Float64,
 )
     nboot <= 0 && return Float64[]
-    if surrogate isa PhaseRandomize && encoder isa PreEncoded
+    if (surrogate isa PhaseRandomize || surrogate isa SeasonalAnomalyShift) && encoder isa PreEncoded
         throw(ArgumentError(
-            "PhaseRandomize produces continuous surrogate series and cannot be combined with PreEncoded(). " *
+            "$(typeof(surrogate)) produces continuous surrogate series and cannot be combined with PreEncoded(). " *
             "Use ConditionalShuffle(), CircularShift(), SeasonalShift(), BlockShuffle(), or MarkovBlockBootstrap()."
         ))
     end
@@ -330,6 +330,16 @@ function _run_surrogates(
         spec = _fit_phase_spectrum(x_raw)
         for b in 1:nboot
             xb = _sample_phase_surrogate(spec, rng)
+            sx_b = encode(encoder, xb)
+            tval, _ = sz === nothing ?
+                raw_renyi_te(sx_b, sy; q, k, l, h, target_lag, τx, τy, base) :
+                raw_conditional_renyi_te(sx_b, sy, sz; q, k, l, m, h, target_lag, τx, τy, τz, base)
+            vals[b] = tval
+        end
+    elseif surrogate isa SeasonalAnomalyShift
+        amodel = _fit_seasonal_anomaly(x_raw, surrogate.period, surrogate.min_shift)
+        for b in 1:nboot
+            xb = _sample_seasonal_anomaly(amodel, rng)
             sx_b = encode(encoder, xb)
             tval, _ = sz === nothing ?
                 raw_renyi_te(sx_b, sy; q, k, l, h, target_lag, τx, τy, base) :

@@ -45,6 +45,68 @@ function generate_surrogate(surr::SeasonalShift, x::AbstractVector{T}, rng::Abst
     return out
 end
 
+# Precomputed seasonal anomaly decomposition matching `arte:::surrogate_source(..., "anomaly")`
+struct _SeasonalAnomalyModel
+    mu::Vector{Float64}
+    sd::Vector{Float64}
+    anomaly::Vector{Float64}
+    min_shift::Int
+end
+
+function _fit_seasonal_anomaly(x::AbstractVector{<:Real}, period::Int, min_shift::Int)
+    Base.require_one_based_indexing(x)
+    n = length(x)
+    xf = Float64.(x)
+    seasons = [mod1(t, period) for t in 1:n]
+    mu = Vector{Float64}(undef, n)
+    sd = Vector{Float64}(undef, n)
+    for s in 1:period
+        idxs = [t for t in 1:n if seasons[t] == s]
+        vals = [xf[t] for t in idxs if isfinite(xf[t])]
+        m = isempty(vals) ? NaN : mean(vals)
+        v = length(vals) > 1 ? std(vals) : NaN
+        sv = (isfinite(v) && v > 0.0) ? v : 1.0
+        for t in idxs
+            mu[t] = m
+            sd[t] = sv
+        end
+    end
+    anom = [(isfinite(xf[t]) && isfinite(mu[t])) ? (xf[t] - mu[t]) / sd[t] : NaN for t in 1:n]
+    return _SeasonalAnomalyModel(mu, sd, anom, min_shift)
+end
+
+# Deterministic index-map application (1-based `idx[t]` matches R `mu + s * anomaly[idx]`)
+function _apply_seasonal_anomaly_index(model::_SeasonalAnomalyModel, idx::AbstractVector{Int})
+    n = length(model.mu)
+    out = Vector{Float64}(undef, n)
+    @inbounds for t in 1:n
+        a = model.anomaly[idx[t]]
+        out[t] = isfinite(a) ? model.mu[t] + model.sd[t] * a : NaN
+    end
+    return out
+end
+
+function _sample_seasonal_anomaly(model::_SeasonalAnomalyModel, rng::AbstractRNG)
+    n = length(model.mu)
+    n <= 2 && return copy(model.mu)
+    lo = min(model.min_shift, max(1, (n - 1) ÷ 2))
+    hi = max(lo, n - lo)
+    # Match circular shift convention: idx[t] = ((t + shift - 1) % n) + 1
+    shift = rand(rng, lo:hi)
+    out = Vector{Float64}(undef, n)
+    @inbounds for t in 1:n
+        src = mod1(t + shift, n)
+        a = model.anomaly[src]
+        out[t] = isfinite(a) ? model.mu[t] + model.sd[t] * a : NaN
+    end
+    return out
+end
+
+function generate_surrogate(surr::SeasonalAnomalyShift, x::AbstractVector{<:Real}, rng::AbstractRNG)
+    model = _fit_seasonal_anomaly(x, surr.period, surr.min_shift)
+    return _sample_seasonal_anomaly(model, rng)
+end
+
 function generate_surrogate(surr::BlockShuffle, x::AbstractVector{T}, rng::AbstractRNG) where {T}
     Base.require_one_based_indexing(x)
     n = length(x)
