@@ -10,6 +10,8 @@ docs/src/vignettes/
 vignettes/*.html
 vignettes/*_files/
 vignettes/.quarto/
+vignettes/.gitignore
+**/*.quarto_ipynb
 
 # Large raw downloaded datasets & regeneratable experiment outputs
 /data/

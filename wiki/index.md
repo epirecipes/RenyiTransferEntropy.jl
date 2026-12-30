@@ -1,7 +1,7 @@
 ---
 okf_version: "0.3"
 title: Rényi Transfer Entropy for Epidemic and Health-System Forecasting
-description: Research wiki documenting RenyiTransferEntropy.jl methods, datasets (BDBV-Modeling-Hub, NHS-EAD-forecast, and panelPomp UK measles), structured hypotheses, reproducible experiments, and forecasting findings.
+description: Research wiki documenting RenyiTransferEntropy.jl methods, datasets (BDBV-Modeling-Hub, NHS-EAD-forecast, panelPomp UK measles, and Project Tycho Level 2), structured hypotheses, reproducible experiments, and forecasting findings.
 license: MIT
 ---
 
@@ -17,6 +17,7 @@ license: MIT
 * [BDBV Modeling Hub](datasets/bdbv-modeling-hub.md) - 2026 DRC Bundibugyo Ebola outbreak target time series, daily onset counts, and province reporting delays.
 * [NHS-EAD Forecast](datasets/nhs-ead-forecast.md) - Bristol NHS daily Estimated Avoidable Deaths and 220+ near-real-time hospital and operational predictors.
 * [UK Measles (panelPomp)](datasets/uk-measles.md) - Pre-vaccination weekly measles cases, annual demographics, and coordinates for 362 towns and cities in England and Wales (1944–1965).
+* [Project Tycho Level 2 (US 1888–2014)](datasets/project-tycho.md) - Standardized historical weekly US state and city counts across 112 disease-event-scale series groups (Poliomyelitis, Smallpox, Hepatitis A, Pneumonia & Influenza, Scarlet Fever, Measles; Zenodo `10.5281/zenodo.12608994`).
 
 # Hypotheses
 
@@ -34,10 +35,11 @@ license: MIT
 * [H12: Day-Level Delay Nowcasting, Ebola Generation-Time Renewal Prior, and Multi-Lag/Acceleration De-Waved RTE](hypotheses/h12-bdbv-renewal-daily-multilag.md) - Do day-level block nowcasting, Ebola generation-time renewal dynamics, or multi-lag/acceleration de-waved RTE push BDBV performance further?
 * [H13: De-Waved RTE, Bin-Free Gaussian-Copula Conditional TE, and Lag-3 Nowcast-Bridging on NHS-EAD](hypotheses/h13-nhs-ead-dewaved-gcopula.md) - Do de-waved RTE, bin-free Gaussian-copula conditional TE, and lag-3 operational nowcasting separate acute hospital triggers from winter co-seasonality and improve NHS-EAD forecasts?
 * [H14: Predictive Spatial Flows, CCS Hierarchy, and Out-of-Sample Forecasting in UK Measles](hypotheses/h14-uk-measles-spatial-rte.md) - Does RTE recover the Grenfell–Bjørnstad CCS hub hierarchy and gravity-model distance decay in `panelPomp::uk_measles`, distinguish exogenous seasonality from endogenous-mediator conditioning, and improve spatial forecasts and fadeout re-introduction?
+* [H15: Cross-Disease RTE Suitability Survey Across Project Tycho Level 2](hypotheses/h15-tycho-rte-survey.md) - Which Project Tycho US disease panels (Poliomyelitis, Pneumonia & Influenza, Smallpox, Hepatitis A, Scarlet Fever, Measles, and within-city multi-pathogen series) provide the strongest spatial flow and strictly nested forecasting benchmarks for RTE?
 
 # Experiments
 
-* [Experiments Index](experiments/index.md) - Fourteen reproducible hypothesis-driven experiments stored under `/experiments/`.
+* [Experiments Index](experiments/index.md) - Fifteen reproducible hypothesis-driven experiments stored under `/experiments/`.
 
 # Findings
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env julia
-# Single-source manifest for the RenyiTransferEntropy.jl 3-part, 7-vignette curriculum.
+# Single-source manifest for the RenyiTransferEntropy.jl 4-part, 12-vignette curriculum.
 # Running `julia vignettes/manifest.jl` validates file presence and regenerates
 # `vignettes/index.qmd` (and `docs/src/vignettes.md` when docs/src/ exists).
 
@@ -91,6 +91,48 @@ const VIGNETTE_PARTS = [
             ),
         ],
     ),
+    VignettePart(
+        "Part IV",
+        "Project Tycho US Surveillance Case Studies (1920–2004): Graphs.jl Networks & Rényi vs. Shannon",
+        "Five figure-rich visual case studies built on Project Tycho Level 2 (Zenodo 10.5281/zenodo.12608994, CC-BY-4.0) combining `Graphs.jl` directed predictive flow networks, `CairoMakie` geographic & trajectory visualizations, head-to-head Rényi (q != 1) vs. Shannon (q = 1) benchmarks, and strictly nested spatial forecasting.",
+        [
+            VignetteEntry(
+                8,
+                "08_tycho_polio_continental_wave",
+                "Project Tycho US Poliomyelitis: Continental Wave, Graphs.jl Network & Forecasting",
+                "US state polio (1930–1955): South→North Hovmöller wave, `Graphs.SimpleDiGraph` interstate flow maps, bulk Rényi q=2.0 vs. Shannon q=1.0 locality (6.7× vs. 5.4× Near/Far), and −19% to −26% nested spatial forecasting gains",
+                "1, 2, 3, 4",
+            ),
+            VignetteEntry(
+                9,
+                "09_tycho_pi_airhub_network",
+                "Project Tycho 122-Cities Pneumonia & Influenza: Air-Hub Network & Rényi Tail Advantage",
+                "US metropolitan P&I deaths (1968–2004): non-local `Graphs.jl` air-hub topology, escort-weight mechanics, +22% more BH-FDR edges at q=1.5–2.0, and Rényi q=2.0 (h=2w) & q=0.5 (h=4w) beating Shannon TE in nested forecasting",
+                "1, 2, 3, 4, 8",
+            ),
+            VignetteEntry(
+                10,
+                "10_tycho_scarlet_fever_endemic",
+                "Project Tycho US Scarlet Fever: High-Completeness Endemic Flows & Two-Sided Rényi Gains",
+                "98.8%-complete state scarlet fever (1928–1951): `Graphs.jl` Midwest–Northeast corridors, sharper spatial localization at q=0.5–0.75 vs. Shannon, and Rényi q=2.0 & q=0.5 forecasting wins at h=2 and h=4 weeks",
+                "1, 2, 3, 4, 8",
+            ),
+            VignetteEntry(
+                11,
+                "11_tycho_hepatitis_a_nonstationarity",
+                "Project Tycho US Hepatitis A: Unconfounded Distance Decay & Non-Stationary Forecast Failure",
+                "Low-seasonality state Hepatitis A (1966–1994, Seas R²=0.011): steepest distance decay (r=−0.57), q=1.5–2.0 gains over Shannon, `Graphs.jl` regional clusters, epoch-rewiring diagnosis, and static vs. rolling-window forecast comparison",
+                "2, 3, 4, 8",
+            ),
+            VignetteEntry(
+                12,
+                "12_tycho_multipathogen_falsification",
+                "Project Tycho 12-City × 4-Pathogen Panel: Seasonal Falsification, Graphs.jl & Rényi Synthesis",
+                "12 US cities × 4 concurrent diseases (1920–1945): `Graphs.jl` seasonal falsification cliff (IIDShuffle 12/12 collapsed by CondPhase q=0.5 & BlockShuffle(52)), 12-city spatial positive control, forecasting falsification, and 5-panel Rényi vs. Shannon guide",
+                "2, 3, 4, 8, 9, 10, 11",
+            ),
+        ],
+    ),
 ]
 
 const MATURITY_TABLE = """
@@ -158,7 +200,7 @@ function generate_all()
     index_qmd = """
     ---
     title: "RenyiTransferEntropy.jl Vignettes"
-    subtitle: "A 3-Part Curriculum from Rényi Transfer Entropy Basics and Seasonal Surrogates to De-Waved Confounding Control, Mack (1993) Nowcasting, and UK Measles Spatial Flows"
+    subtitle: "A 4-Part Curriculum from Rényi Transfer Entropy Basics and Seasonal Surrogates to De-Waved Confounding Control, UK Measles, and Five Project Tycho US Surveillance Case Studies"
     ---
 
     Welcome to the **RenyiTransferEntropy.jl** vignette series ($(n) executable Quarto `.qmd` notebooks using the Julia engine). The curriculum progresses from foundational Rényi transfer entropy estimation and structured surrogate calibration through conditional-permutation, de-waved, and Gaussian-copula confounding control, reporting-lag forecast screening, exposure-weighted Mack (1993) delay nowcasting, and applied epidemiological case studies—featuring an end-to-end analysis of pre-vaccination **UK measles (`panelPomp::uk_measles`, 1944–1965)**.
@@ -188,7 +230,7 @@ function generate_all()
         docs_md = """
         # Vignettes
 
-        The vignettes are $(n) executable Quarto documents (Julia engine) in the `vignettes/` directory of the repository, organized into three parts. Run from the repository root:
+        The vignettes are $(n) executable Quarto documents (Julia engine) in the `vignettes/` directory of the repository, organized into four parts. Run from the repository root:
 
         ```sh
         julia --project=vignettes -e 'using Pkg; Pkg.develop(path="."); Pkg.instantiate()'

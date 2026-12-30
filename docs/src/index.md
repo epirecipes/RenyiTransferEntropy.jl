@@ -43,4 +43,4 @@ res = renyi_te(
 )
 ```
 
-See the [Vignettes](vignettes.md) page for the complete 3-part, 7-notebook Quarto curriculum (including an end-to-end study of pre-vaccination UK measles spatial flows) and the [API Reference](api.md) for all exported types and functions.
+See the [Vignettes](vignettes.md) page for the complete 4-part, 12-notebook Quarto curriculum (including pre-vaccination UK measles spatial flows and five figure-rich Project Tycho US surveillance case studies with `Graphs.jl` networks and Rényi-vs-Shannon benchmarks) and the [API Reference](api.md) for all exported types and functions.

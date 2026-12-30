@@ -1,0 +1,294 @@
+---
+title: "10. Project Tycho US Scarlet Fever: High-Completeness Endemic Flows & Two-Sided Rényi Gains"
+subtitle: "98.8%-complete state surveillance (1928–1951), Graphs.jl regional corridors, sharper spatial localization at q < 1, and Rényi forecast wins over Shannon at both h = 2 and h = 4 weeks"
+engine: julia
+---
+
+## Why Pre-Antibiotic US Scarlet Fever Is an Ideal Clean Endemic Benchmark
+
+Before widespread penicillin use after World War II, **Scarlet Fever** (*Streptococcus pyogenes*) was one of the most completely reported endemic childhood infections in the United States. Our 20-state Project Tycho Level 2 panel (`1928–1951`, 1,249 weeks) boasts **`98.8%` minimum completeness** across all 20 states, virtually zero missing weeks, strong annual winter–spring seasonality (`Seasonal R² = 0.564`), and rich multi-year inter-epidemic cycles.
+
+This cleanliness makes Scarlet Fever an exceptional laboratory for dissecting **how Rényi TE ($q \ne 1$) separates two distinct regimes that Shannon TE ($q = 1.0$) blends together**:
+
+1. **Spatial Localization ($q < 1$ wins):** Under calendar-phase conditioning, tail-sensitive Rényi orders ($q = 0.5\text{–}0.75$) achieve sharper geographic distance decay ($r = -0.365$) and higher Near/Far enrichment (**1.43×**) than Shannon ($q = 1.0$, $r = -0.337$, `1.33×`), whereas $q = 2.0$ blurs geography ($r = -0.105$).
+2. **Out-of-Sample Endemic Forecasting (both $q = 0.5$ and $q = 2.0$ beat Shannon!):** In strictly nested 1945–1951 forecasting, **`Renyi_q20`** beats **`Shannon_q10`** at *both* $h = 2$ weeks (`-3.41%` vs. `-3.00%`) and $h = 4$ weeks (`-3.05%` vs. `-2.80%`), while **`Renyi_q05`** beats Shannon at $h = 2$ weeks (`-3.11%`) with cleaner upper-tail stability!
+
+## 1. Loading the Panel & Inspecting Endemic Synchrony + Post-War Penicillin Decline
+
+```{julia}
+include("tycho_helpers.jl")
+set_tycho_theme!()
+
+p = load_tycho_spatial_panel("scarlet_state")
+T, M = size(p.Y)
+seas_r2 = mean(seasonal_r2(p.L[:, j]) for j in 1:M)
+@printf("Loaded US Scarlet Fever panel: %d weeks (%s to %s), %d states, min completeness = %.1f%%, Seas R² = %.3f\n",
+        T, first(p.dates), last(p.dates), M, 100 * minimum(p.comps), seas_r2)
+
+# Figure 1: Spatiotemporal heatmap (West -> East) + annual seasonal cycle & secular decline
+lon_ord = sortperm(p.lons) # West -> East
+yr_vals = year.(p.dates) .+ (dayofyear.(p.dates) .- 1) ./ 365.25
+
+fig1 = Figure(size = (940, 460))
+ax1 = Axis(fig1[1, 1];
+           title = "US State Scarlet Fever (log(1+cases)), Ordered West → East (1928–1951)",
+           xlabel = "Year", ylabel = "State (West → East)",
+           yticks = (1:M, p.units[lon_ord]))
+Z_sc = [p.L[t, lon_ord[j]] for t in 1:T, j in 1:M]
+hm = heatmap!(ax1, yr_vals, 1:M, Z_sc; colormap = :magma, nan_color = colorant"#E2E8F0")
+vlines!(ax1, [1945.0]; color = PAL.gold, linestyle = :dash, linewidth = 1.8)
+text!(ax1, 1945.3, 1.8; text = "Penicillin era\n(test split)", fontsize = 8.5, color = PAL.gold, font = :bold)
+Colorbar(fig1[1, 2], hm; label = "log(1 + weekly cases)")
+
+# Right panel: regional seasonal profiles (Midwest vs. Northeast vs. South)
+ax2 = Axis(fig1[1, 3];
+           title = "Strong Winter–Spring\nSeasonal Synchrony",
+           xlabel = "Week of Year", ylabel = "Mean log(1 + cases)")
+ne_idx = findall(i -> p.lons[i] > -80.0 && p.lats[i] > 38.0, 1:M)
+mw_idx = findall(i -> -96.0 <= p.lons[i] <= -80.0 && p.lats[i] > 38.0, 1:M)
+so_idx = findall(i -> p.lats[i] <= 38.0, 1:M)
+wks = 1:52
+for (grp, lbl, col) in [(ne_idx, "Northeast", PAL.navy), (mw_idx, "Midwest", PAL.teal), (so_idx, "South/West", PAL.coral)]
+    isempty(grp) && continue
+    prof = [mean(p.L[t, j] for t in 1:T, j in grp if week(p.dates[t]) == w && isfinite(p.L[t, j])) for w in wks]
+    lines!(ax2, wks, prof; color = col, linewidth = 2.4, label = lbl)
+end
+axislegend(ax2; position = :rt)
+colsize!(fig1.layout, 1, Relative(0.62))
+colsize!(fig1.layout, 3, Relative(0.32))
+fig1
+```
+
+## 2. Rényi $q$-Spectrum vs. Shannon ($q = 1.0$): Tail Localization vs. Bulk Blending
+
+Let's sweep $q \in \{0.5, 0.75, 1.0, 1.5, 2.0\}$ under `CondPhase` (`QuantileBins(3)` + `ConditionalShuffle()`) and compare against continuous `Deseas_GCop` and `GCop_CondAgg` at $h = 2$ weeks:
+
+```{julia}
+h_gen = 2
+nboot = 79
+L_deseas = hcat([seasonal_anomaly(p.L[:, j]; period = TYCHO_P_YR, harmonics = 2) for j in 1:M]...)
+qs_scan = [0.5, 0.75, 1.0, 1.5, 2.0]
+
+E_cond = Dict(q => fill(NaN, M, M) for q in qs_scan)
+P_cond = Dict(q => fill(NaN, M, M) for q in qs_scan)
+E_gds  = fill(NaN, M, M); P_gds = fill(NaN, M, M)
+E_gca  = fill(NaN, M, M); P_gca = fill(NaN, M, M)
+
+for i in 1:M, j in 1:M
+    i == j && continue
+    x, y = p.Y[:, i], p.Y[:, j]
+    z_l2o = [isfinite(p.agg[t]) && isfinite(x[t]) && isfinite(y[t]) ?
+             log1p(max(0.0, p.agg[t] - x[t] - y[t])) : NaN for t in 1:T]
+
+    for q in qs_scan
+        rng1 = MersenneTwister(280_000 + round(Int, 100q) + 100i + j)
+        r1 = conditional_renyi_te(x, y, p.cal_phase4; q = q, h = h_gen,
+                                  encoder = QuantileBins(3), encoder_z = PreEncoded(),
+                                  surrogate = ConditionalShuffle(), nboot = nboot, rng = rng1)
+        E_cond[q][i, j] = r1.effective_te; P_cond[q][i, j] = r1.pvalue
+    end
+
+    rng2 = MersenneTwister(295_000 + 100i + j)
+    rg1 = gcopula_conditional_te(L_deseas[:, i], L_deseas[:, j]; h = h_gen,
+                                 surrogate = BlockShuffle(52), nboot = nboot, rng = rng2)
+    rg2 = gcopula_conditional_te(p.L[:, i], p.L[:, j], z_l2o; h = h_gen,
+                                 surrogate = BlockShuffle(52), nboot = nboot, rng = rng2)
+    E_gds[i, j] = rg1.effective_te; P_gds[i, j] = rg1.pvalue
+    E_gca[i, j] = rg2.effective_te; P_gca[i, j] = rg2.pvalue
+end
+
+println("US Scarlet Fever q-Spectrum vs. Shannon (q = 1.0) [h = 2 wks, 380 pairs]:")
+println("Estimator    | q    | FDR<=.05 | r(eTE,logD) | Near/Far | ρ_S(Net,Vol) | Top Corridor")
+println("-------------+------+----------+-------------+----------+--------------+------------------")
+m_cond = Dict{Float64, NamedTuple}()
+for q in qs_scan
+    mc = spatial_network_metrics(E_cond[q], P_cond[q], p.D_km, p.lats, p.tots)
+    m_cond[q] = mc
+    bi, bj = argmax([i == j || !isfinite(E_cond[q][i, j]) ? -Inf : E_cond[q][i, j] for i in 1:M, j in 1:M]).I
+    tag = q == 1.0 ? " (Shannon)" : ""
+    @printf("%-12s | %.2f | %3d /380 |     %+.3f   |   %4.2fx  |    %+.3f     | %s->%s (%.3f)%s\n",
+            "CondPhase", q, mc.n_fdr, mc.r_dist, mc.near_far, mc.rho_vol,
+            p.units[bi], p.units[bj], E_cond[q][bi, bj], tag)
+end
+for (nm, E, P) in [("Deseas_GCop", E_gds, P_gds), ("GCop_CondAgg", E_gca, P_gca)]
+    mm = spatial_network_metrics(E, P, p.D_km, p.lats, p.tots)
+    bi, bj = argmax([i == j || !isfinite(E[i, j]) ? -Inf : E[i, j] for i in 1:M, j in 1:M]).I
+    @printf("%-12s |  --  | %3d /380 |     %+.3f   |   %4.2fx  |    %+.3f     | %s->%s (%.3f)\n",
+            nm, mm.n_fdr, mm.r_dist, mm.near_far, mm.rho_vol, p.units[bi], p.units[bj], E[bi, bj])
+end
+
+# Figure 2: Rényi q < 1 sharpens geographic specificity over Shannon q = 1.0 and q = 2.0
+fig2 = Figure(size = (940, 360))
+ax_a = Axis(fig2[1, 1]; title = "A. Geographic Specificity Peaks at q < 1",
+            xlabel = "Rényi Order q", ylabel = "|r(eTE, log Distance)|")
+vlines!(ax_a, [1.0]; color = PAL.slate, linestyle = :dash, linewidth = 1.3)
+lines!(ax_a, qs_scan, [-m_cond[q].r_dist for q in qs_scan]; color = PAL.teal, linewidth = 2.6)
+scatter!(ax_a, qs_scan, [-m_cond[q].r_dist for q in qs_scan]; color = PAL.teal, markersize = 9)
+text!(ax_a, 1.04, 0.14; text = "Shannon\nq = 1.0", fontsize = 8.5, color = PAL.slate)
+
+ax_b = Axis(fig2[1, 2]; title = "B. Near/Far (<600km) Enrichment vs. q",
+            xlabel = "Rényi Order q", ylabel = "Near/Far Mean eTE Ratio")
+vlines!(ax_b, [1.0]; color = PAL.slate, linestyle = :dash, linewidth = 1.3)
+lines!(ax_b, qs_scan, [m_cond[q].near_far for q in qs_scan]; color = PAL.coral, linewidth = 2.6)
+scatter!(ax_b, qs_scan, [m_cond[q].near_far for q in qs_scan]; color = PAL.coral, markersize = 9)
+
+ax_c = Axis(fig2[1, 3]; title = "C. Edge Ratio: Rényi q=0.5 vs. Shannon q=1.0",
+            xlabel = "Inter-State Distance (km)", ylabel = "eTE(q=0.5) − eTE(q=1.0)")
+d_all = [p.D_km[i, j] for i in 1:M, j in 1:M if i != j]
+diff_05_10 = [E_cond[0.5][i, j] - E_cond[1.0][i, j] for i in 1:M, j in 1:M if i != j]
+hlines!(ax_c, [0.0]; color = :black, linestyle = :dash)
+scatter!(ax_c, d_all, diff_05_10; color = [d < 600 ? (PAL.teal, 0.85) : (PAL.muted, 0.45) for d in d_all], markersize = 6)
+fig2
+```
+
+What a crisp contrast with Polio (Vignette 8)! Because Scarlet Fever is **98.8% complete with almost no zeros**, $q < 1$ (`0.5–0.75`) is *not* corrupted by zero-inflation—instead, it focuses directly on rare epidemic peak/trough transitions between neighboring Midwest & Northeast states (`IN → PA`, `OH ↔ PA`, `IL → IN/MI`), achieving **stronger geographic localization than both Shannon ($q = 1.0$) and bulk $q = 2.0$**!
+
+## 3. `Graphs.jl` Directed Regional Flow Networks
+
+Let's construct and compare the `Graphs.SimpleDiGraph` networks for **Tail-Weighted Rényi `CondPhase q = 0.5`** vs. **Continuous `Deseas_GCop`** (showing `Graphs.pagerank`, `Graphs.betweenness_centrality`, and regional connectivity):
+
+```{julia}
+net_q05 = build_te_digraph(E_cond[0.5], P_cond[0.5]; top_k = 28, require_fdr = true)
+net_gds = build_te_digraph(E_gds, P_gds; top_k = 28, require_fdr = true)
+
+println("Graphs.jl Scarlet Fever Network Topology:")
+@printf("  Rényi q=0.5 : %3d BH-FDR edges total; top-%d subgraph has %d SCCs, max betweenness = %.3f\n",
+        net_q05.n_fdr, ne(net_q05.g), length(net_q05.sccs), maximum(net_q05.betweenness))
+@printf("  Deseas_GCop : %3d BH-FDR edges total; top-%d subgraph has %d SCCs, max betweenness = %.3f\n",
+        net_gds.n_fdr, ne(net_gds.g), length(net_gds.sccs), maximum(net_gds.betweenness))
+
+println("\n  Top 8 States by Graphs.jl PageRank & Net Outflow [Rényi q = 0.5]:")
+println("  State | OutDeg | InDeg | PageRank | Betweenness | Net eTE (q=0.5)")
+println("  ------+--------+-------+----------+-------------+----------------")
+for i in sortperm(net_q05.net_out; rev = true)[1:8]
+    @printf("  %-5s |   %2d   |  %2d   |  %.4f  |    %.4f   |    %+.5f\n",
+            p.units[i], net_q05.out_deg[i], net_q05.in_deg[i],
+            net_q05.pagerank[i], net_q05.betweenness[i], net_q05.net_out[i])
+end
+
+# Figure 3: Side-by-side Graphs.jl directed geographic networks
+fig3 = Figure(size = (1020, 420))
+ax_n1 = Axis(fig3[1, 1])
+sc1 = plot_us_te_network!(ax_n1, net_q05, p.short_labels, p.lons, p.lats;
+                          title = "A. Rényi q = 0.5 (Top $(ne(net_q05.g)) BH-FDR Corridors)",
+                          edge_color = PAL.teal)
+ax_n2 = Axis(fig3[1, 2])
+sc2 = plot_us_te_network!(ax_n2, net_gds, p.short_labels, p.lons, p.lats;
+                          title = "B. Deseasonalized GCop (Top $(ne(net_gds.g)) BH-FDR Corridors)",
+                          edge_color = PAL.purple)
+Colorbar(fig3[1, 3], sc1; label = "Mean Net Outflow\n(Red = Source, Blue = Sink)", width = 14)
+Label(fig3[0, 1:2], "US Scarlet Fever Regional Predictive Flow Networks (Graphs.SimpleDiGraph, h = 2 Weeks)";
+      fontsize = 13, font = :bold)
+fig3
+```
+
+```{julia}
+# Figure 4: Distance decay curves + Directed Adjacency Heatmap of top regional cluster
+fig4 = Figure(size = (940, 380))
+ax_d = Axis(fig4[1, 1];
+            title = "A. Distance Decay: Rényi q=0.5 vs. Shannon q=1.0 vs. Deseas_GCop",
+            xlabel = "Inter-State Distance (km)", ylabel = "Normalized eTE (z-score)")
+d_all = [p.D_km[i, j] for i in 1:M, j in 1:M if i != j]
+edges_km = [0.0, 450.0, 800.0, 1250.0, 1900.0, 4500.0]
+for (E_cur, lbl, col) in [(E_cond[0.5], "Rényi q = 0.5", PAL.teal),
+                          (E_cond[1.0], "Shannon q = 1.0", PAL.slate),
+                          (E_gds,       "Deseas_GCop", PAL.purple)]
+    ev = [E_cur[i, j] for i in 1:M, j in 1:M if i != j]
+    ez = (ev .- mean(ev)) ./ std(ev)
+    bx = Float64[]; by = Float64[]
+    for b in 1:(length(edges_km) - 1)
+        idx = findall(k -> edges_km[b] <= d_all[k] < edges_km[b + 1], eachindex(d_all))
+        isempty(idx) && continue
+        push!(bx, mean(d_all[idx])); push!(by, mean(ez[idx]))
+    end
+    lines!(ax_d, bx, by; color = col, linewidth = 2.4, label = lbl)
+    scatter!(ax_d, bx, by; color = col, markersize = 7.5)
+end
+hlines!(ax_d, [0.0]; color = PAL.muted, linestyle = :dash)
+axislegend(ax_d; position = :rt)
+
+# Right panel: Effective TE matrix sorted by longitude (West -> East) showing block-diagonal regional clusters
+ax_m = Axis(fig4[1, 2];
+            title = "B. Effective TE Matrix (Deseas_GCop, Sorted West → East)",
+            xlabel = "Target State", ylabel = "Source State",
+            xticks = (1:M, p.units[lon_ord]), yticks = (1:M, p.units[lon_ord]),
+            xticklabelrotation = π / 2, xticklabelsize = 7.5, yticklabelsize = 7.5)
+M_sorted = [i == j ? NaN : E_gds[lon_ord[i], lon_ord[j]] for i in 1:M, j in 1:M]
+hm2 = heatmap!(ax_m, 1:M, 1:M, M_sorted'; colormap = :viridis, nan_color = :white)
+Colorbar(fig4[1, 3], hm2; label = "eTE (nats)", width = 12)
+fig4
+```
+
+Look at Panel B of Figure 4: sorting states West $\to$ East produces a clean **block-diagonal structure** in the Midwest/Northeast corridor (`IL`, `IN`, `MI`, `OH`, `PA`, `NY`, `NJ`, `MA`)!
+
+## 4. Strictly Nested Out-of-Sample Forecasting (`1945–1951`): Rényi Beats Shannon at Both Horizons
+
+```{julia}
+strats = ["AR_Seasonal", "GeoNearest", "Pearson", "Shannon_q10", "Renyi_q05", "Renyi_q20", "Dewaved_q10", "Deseas_GCop"]
+fc = run_tycho_nested_forecast(p; use_hurdle = false, horizons = (2, 4), strategies = strats)
+
+for h in (2, 4)
+    println("\n--- US Scarlet Fever Strictly Nested Forecasts (1945–1951, h = $h weeks) ---")
+    println("Strategy     | LogMSE  | Δ vs AR   | Tail-MSE | Δ Tail")
+    println("-------------+---------+-----------+----------+---------")
+    for st in strats
+        s = fc[h].summary[st]
+        @printf("%-12s | %.5f | %+7.2f%%  |  %.5f | %+6.1f%%\n",
+                st, s.mse, s.delta_pct, s.tail_mse, s.tail_delta_pct)
+    end
+end
+
+# Figure 5: Strictly nested forecasting bars
+fig5 = plot_forecast_bars(fc, strats;
+                          title = "US Scarlet Fever: Rényi TE (q = 2.0 & q = 0.5) Beats Shannon (q = 1.0) & Baselines")
+fig5
+```
+
+Look closely at Figure 5:
+- At **$h = 2$ weeks**, **`Renyi_q20` (`-3.41%`)** and **`Renyi_q05` (`-3.11%`)** both outperform **`Shannon_q10` (`-3.00%`)**, `Pearson` (`-2.25%`), `Deseas_GCop` (`-1.86%`), and `GeoNearest` (`-0.79%`)—and `Renyi_q05` avoids the upper-tail degradation (`0.0%` vs. Shannon `+1.8%`)!
+- At **$h = 4$ weeks**, **`Renyi_q20` (`-3.05%`)** beats **`Shannon_q10` (`-2.80%`)**, `Pearson` (`-2.39%`), and `GeoNearest` (`+1.12%`, which actually hurts!).
+
+```{julia}
+# Figure 6: Per-state forecast gains (h=2w) + held-out epidemic trajectories
+fig6 = Figure(size = (960, 400))
+g_r20 = [100 * (fc[2].per_unit_mse["Renyi_q20"][j] - fc[2].per_unit_mse["AR_Seasonal"][j]) / fc[2].per_unit_mse["AR_Seasonal"][j] for j in 1:M]
+g_r05 = [100 * (fc[2].per_unit_mse["Renyi_q05"][j] - fc[2].per_unit_mse["AR_Seasonal"][j]) / fc[2].per_unit_mse["AR_Seasonal"][j] for j in 1:M]
+g_sh  = [100 * (fc[2].per_unit_mse["Shannon_q10"][j] - fc[2].per_unit_mse["AR_Seasonal"][j]) / fc[2].per_unit_mse["AR_Seasonal"][j] for j in 1:M]
+ord_s = sortperm(g_r20; rev = true)
+
+ax_st = Axis(fig6[1, 1];
+             title = "A. Per-State LogMSE Change at h = 2 Weeks",
+             xlabel = "% Δ LogMSE vs. AR_Seasonal", ylabel = "State",
+             yticks = (1:M, p.units[ord_s]))
+vlines!(ax_st, [0.0]; color = :black, linestyle = :dash)
+barplot!(ax_st, 1:M, g_r20[ord_s]; direction = :x, color = (PAL.coral, 0.78), label = "Rényi q = 2.0")
+scatter!(ax_st, g_r05[ord_s], 1:M; color = PAL.teal, markersize = 7, label = "Rényi q = 0.5")
+scatter!(ax_st, g_sh[ord_s],  1:M; color = PAL.slate, markersize = 6, marker = :diamond, label = "Shannon q = 1.0")
+axislegend(ax_st; position = :lb)
+
+best_j = ord_s[end]
+td = fc[2].test_dates
+win = findall(dt -> Date(1946, 1, 1) <= dt <= Date(1950, 12, 31), td)
+x_yr = year.(td[win]) .+ (dayofyear.(td[win]) .- 1) ./ 365.25
+
+ax_tr = Axis(fig6[1, 2];
+             title = @sprintf("B. Held-Out 2-Week-Ahead Scarlet Fever: %s (Rényi q=2 %+.1f%%)",
+                              p.units[best_j], g_r20[best_j]),
+             xlabel = "Year", ylabel = "log(1 + weekly cases)")
+lines!(ax_tr, x_yr, fc[2].y_true[win, best_j]; color = :black, linewidth = 2.2, label = "Observed")
+lines!(ax_tr, x_yr, fc[2].preds["AR_Seasonal"][win, best_j]; color = PAL.muted, linewidth = 1.7, linestyle = :dash, label = "AR_Seasonal")
+lines!(ax_tr, x_yr, fc[2].preds["Shannon_q10"][win, best_j]; color = PAL.slate, linewidth = 1.6, label = "Shannon_q10")
+lines!(ax_tr, x_yr, fc[2].preds["Renyi_q20"][win, best_j]; color = PAL.coral, linewidth = 2.0, label = "Rényi_q20")
+axislegend(ax_tr; position = :rt)
+colsize!(fig6.layout, 1, Relative(0.42))
+fig6
+```
+
+## Key Takeaways
+
+1. **Two Distinct Roles on the Rényi $q$-Spectrum:** On high-completeness (`98.8%`) Scarlet Fever data, **$q < 1$ (`0.5–0.75`)** sharpens geographic locality (`r = -0.365`, `1.43×` Near/Far vs. Shannon `-0.337`, `1.33×`), whereas **$q = 2.0$** delivers the strongest bulk endemic forecasting gains (`-3.41%` at $h=2$w and `-3.05%` at $h=4$w, beating Shannon at both horizons).
+2. **Regional Block-Diagonal Structure:** `Graphs.jl` networks and longitude-ordered TE matrices uncover tight Midwest–Northeast endemic transmission corridors (`IN → PA`, `OH ↔ PA`, `IL → IN/MI`) that survive the secular post-1945 antibiotic decline.
+
+## References
+
+- van Panhuis, W. G., et al. (2018). Project Tycho 2.0 (Level 2 v1.1.0, CC-BY-4.0). *Zenodo* `https://doi.org/10.5281/zenodo.12608994`

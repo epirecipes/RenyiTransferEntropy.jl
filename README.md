@@ -15,10 +15,10 @@ A lightweight, pure-Julia (`epirecipes`-style) package for **Rényi Transfer Ent
 
 - [`src/`](src/) — `RenyiTransferEntropy.jl` pure-Julia core source code.
 - [`ext/`](ext/) — Optional `Associations.jl` package extension (`associations_renyi_te`).
-- [`vignettes/`](vignettes/) — Progressive 3-part, 7-vignette executable Quarto curriculum ([`vignettes/index.qmd`](vignettes/index.qmd)), from RTE basics and seasonal surrogates to de-waved/Gaussian-copula TE, nowcasting, pre-vaccination UK measles spatial flows, and applied surveillance workflows.
+- [`vignettes/`](vignettes/) — Progressive 4-part, 12-vignette executable Quarto curriculum ([`vignettes/index.qmd`](vignettes/index.qmd)), from RTE basics and seasonal surrogates to de-waved/Gaussian-copula TE, nowcasting, pre-vaccination UK measles spatial flows, applied surveillance workflows, and five figure-rich Project Tycho US surveillance case studies (`Graphs.jl` directed networks + Rényi vs. Shannon benchmarks).
 - [`test/`](test/) — Mathematical, statistical, and benchmark test suite.
 - [`wiki/`](wiki/) — [Open Knowledge Format (OKF v0.3)](https://github.com/open-knowledge-format/open-knowledge-format/blob/main/SPEC.md) research wiki tracking methods, datasets, hypotheses, experiments, and findings.
-- [`experiments/`](experiments/) — Self-contained, reproducible experiment directories addressing structured hypotheses on synthetic epidemic testbeds, [`BDBV-Modeling-Hub`](https://github.com/InsightNet-US/BDBV-Modeling-Hub), [`NHS-EAD-forecast`](https://github.com/SPHERE-PPL/NHS-EAD-forecast), and [`panelPomp::uk_measles`](https://rdrr.io/cran/panelPomp/man/uk_measles.html).
+- [`experiments/`](experiments/) — Self-contained, reproducible experiment directories addressing structured hypotheses on synthetic epidemic testbeds, [`BDBV-Modeling-Hub`](https://github.com/InsightNet-US/BDBV-Modeling-Hub), [`NHS-EAD-forecast`](https://github.com/SPHERE-PPL/NHS-EAD-forecast), [`panelPomp::uk_measles`](https://rdrr.io/cran/panelPomp/man/uk_measles.html), and [Project Tycho Level 2](https://zenodo.org/records/12608994).
 
 ## Rendering & Verifying Vignettes
 

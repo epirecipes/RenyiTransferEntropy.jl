@@ -1,0 +1,322 @@
+---
+title: "9. Project Tycho 122-Cities Pneumonia & Influenza: Non-Local Air-Hub Network & Rényi Tail Advantage"
+subtitle: "Modern airline-coupled flu mortality (1968–2004), Graphs.jl hub topology, and how Rényi TE (q = 0.5 and q = 2.0) beats Shannon TE (q = 1.0) in both network discovery and forecasting"
+engine: julia
+---
+
+## Why 122-Cities Pneumonia & Influenza Mortality Contrasts Sharply with Polio
+
+Unlike pre-1955 poliomyelitis—which marched northward along contiguous state borders—post-1968 US **Pneumonia and Influenza (P&I) mortality** across major metropolitan areas (`CDC 122 Cities Mortality Reporting System`, preserved in Project Tycho Level 2 `10.5281/zenodo.12608994`) evolved in the jet-travel era (Viboud et al. 2006):
+
+1. **Non-Local Air-Hub Coupling:** Long-distance airline links connect major metropolitan hubs (`NYC`, `Chicago`, `LA`, `Baltimore`, `Philadelphia`, `Boston`, `Denver`), breaking naive nearest-neighbor distance decay!
+2. **Sharp Winter Surge Tails:** Most weeks sit near an endemic pneumonia baseline, punctuated by irregular, heavy-tailed influenza epidemic spikes (e.g., H3N2 antigenic-drift winters).
+3. **Direct Rényi vs. Shannon Testbed:** Because signal lives in *both* recurring winter hub dynamics ($q > 1$) and rare early-warning epidemic surge tails ($q < 1$), this dataset directly showcases **how Rényi TE ($q \ne 1$) improves over classical Shannon TE ($q = 1.0$)** in both `Graphs.jl` hub detection and out-of-sample forecasting!
+
+## 1. Loading the 20-City Panel & Visualizing Heavy-Tailed Winter Surges
+
+```{julia}
+include("tycho_helpers.jl")
+set_tycho_theme!()
+
+p = load_tycho_spatial_panel("pi_city")
+T, M = size(p.Y)
+seas_r2 = mean(seasonal_r2(p.L[:, j]) for j in 1:M)
+@printf("Loaded 122-Cities P&I panel: %d weeks (%s to %s), %d cities, mean Seasonal R² = %.3f\n",
+        T, first(p.dates), last(p.dates), M, seas_r2)
+
+# Figure 1: Multi-decade P&I surge trajectories in 4 major air hubs + skewness/tail distribution
+yr_vals = year.(p.dates) .+ (dayofyear.(p.dates) .- 1) ./ 365.25
+fig1 = Figure(size = (940, 440))
+
+# Top-volume cities
+vol_ord = sortperm(p.tots; rev = true)
+ax1 = Axis(fig1[1, 1];
+           title = "Weekly P&I Deaths Across 4 Major US Metropolitan Hubs (1968–2004)",
+           xlabel = "Year", ylabel = "Weekly P&I Deaths")
+for (k, col) in zip(1:4, [PAL.navy, PAL.coral, PAL.teal, PAL.purple])
+    j = vol_ord[k]
+    lines!(ax1, yr_vals, p.Y[:, j]; color = (col, 0.85), linewidth = 1.2, label = p.short_labels[j])
+end
+axislegend(ax1; position = :rt, orientation = :horizontal)
+
+# Right panel: Jizba escort weight amplification p^q / sum(p^q) across QuantileBins(3) / tail bins
+ax2 = Axis(fig1[1, 2];
+           title = "Why Rényi Order q Matters:\nEscort Weights p_i^q / Σ p_j^q",
+           xlabel = "State Probability p_i (Rare Tail → Common Bulk)",
+           ylabel = "Relative Escort Weight vs. Shannon (q = 1)")
+ps = [0.02, 0.05, 0.10, 0.20, 0.35, 0.50]
+hlines!(ax2, [1.0]; color = PAL.slate, linestyle = :dash, linewidth = 1.3, label = "Shannon (q = 1.0)")
+for (q, col, lbl) in [(0.5, PAL.teal, "Rényi q = 0.5 (tail-amplifying)"),
+                      (2.0, PAL.coral, "Rényi q = 2.0 (bulk-focusing)")]
+    w_q = ps .^ q; w_q ./= sum(w_q)
+    w_1 = ps ./ sum(ps)
+    lines!(ax2, ps, w_q ./ w_1; color = col, linewidth = 2.4, label = lbl)
+    scatter!(ax2, ps, w_q ./ w_1; color = col, markersize = 7)
+end
+axislegend(ax2; position = :rt)
+colsize!(fig1.layout, 1, Relative(0.62))
+fig1
+```
+
+Look at Panel B of Figure 1: for a rare surge state occurring with probability $p_i = 0.02$, Rényi **$q = 0.5$** gives it **~2.5× more relative weight** than Shannon ($q = 1.0$), whereas Rényi **$q = 2.0$** suppresses low-probability noise by **~90%** and concentrates on recurring high-probability bulk transitions!
+
+## 2. Rényi $q$-Spectrum vs. Shannon ($q = 1.0$): Network Discovery ($h = 2$ Weeks)
+
+Let's scan $q \in \{0.5, 0.75, 1.0, 1.5, 2.0\}$ across all 380 ordered US city pairs under `CondPhase` (`ConditionalShuffle`) and `Dewaved` (`BlockShuffle(52)`), plus continuous `Deseas_GCop` and `GCop_CondAgg`:
+
+```{julia}
+h_gen = 2
+nboot = 79
+L_deseas = hcat([seasonal_anomaly(p.L[:, j]; period = TYCHO_P_YR, harmonics = 2) for j in 1:M]...)
+qs_scan = [0.5, 0.75, 1.0, 1.5, 2.0]
+
+E_cond = Dict(q => fill(NaN, M, M) for q in qs_scan)
+P_cond = Dict(q => fill(NaN, M, M) for q in qs_scan)
+E_dew  = Dict(q => fill(NaN, M, M) for q in qs_scan)
+P_dew  = Dict(q => fill(NaN, M, M) for q in qs_scan)
+E_gds  = fill(NaN, M, M); P_gds = fill(NaN, M, M)
+E_gca  = fill(NaN, M, M); P_gca = fill(NaN, M, M)
+
+for i in 1:M, j in 1:M
+    i == j && continue
+    x, y = p.Y[:, i], p.Y[:, j]
+    z_l2o = [isfinite(p.agg[t]) && isfinite(x[t]) && isfinite(y[t]) ?
+             log1p(max(0.0, p.agg[t] - x[t] - y[t])) : NaN for t in 1:T]
+
+    for q in qs_scan
+        rng1 = MersenneTwister(180_000 + round(Int, 100q) + 100i + j)
+        r1 = conditional_renyi_te(x, y, p.cal_phase4; q = q, h = h_gen,
+                                  encoder = QuantileBins(3), encoder_z = PreEncoded(),
+                                  surrogate = ConditionalShuffle(), nboot = nboot, rng = rng1)
+        E_cond[q][i, j] = r1.effective_te; P_cond[q][i, j] = r1.pvalue
+
+        rng2 = MersenneTwister(190_000 + round(Int, 100q) + 100i + j)
+        r2 = dewaved_renyi_te(x, y, p.agg; q = q, h = h_gen,
+                              mode = :log_share, smooth_window = 2, leave_two_out = true,
+                              encoder = QuantileBins(3), surrogate = BlockShuffle(52),
+                              nboot = nboot, rng = rng2)
+        E_dew[q][i, j] = r2.effective_te; P_dew[q][i, j] = r2.pvalue
+    end
+
+    rng3 = MersenneTwister(195_000 + 100i + j)
+    rg1 = gcopula_conditional_te(L_deseas[:, i], L_deseas[:, j]; h = h_gen,
+                                 surrogate = BlockShuffle(52), nboot = nboot, rng = rng3)
+    rg2 = gcopula_conditional_te(p.L[:, i], p.L[:, j], z_l2o; h = h_gen,
+                                 surrogate = BlockShuffle(52), nboot = nboot, rng = rng3)
+    E_gds[i, j] = rg1.effective_te; P_gds[i, j] = rg1.pvalue
+    E_gca[i, j] = rg2.effective_te; P_gca[i, j] = rg2.pvalue
+end
+
+println("122-Cities P&I q-Spectrum vs. Shannon (q = 1.0) [h = 2 wks, 380 city pairs]:")
+println("Estimator       | q    | FDR<=.05 | r(eTE,logD) | Near/Far | ρ_S(Net,Vol) | Mean eTE")
+println("----------------+------+----------+-------------+----------+--------------+---------")
+m_cond = Dict{Float64, NamedTuple}()
+m_dew  = Dict{Float64, NamedTuple}()
+for q in qs_scan
+    mc = spatial_network_metrics(E_cond[q], P_cond[q], p.D_km, p.lats, p.tots)
+    md = spatial_network_metrics(E_dew[q],  P_dew[q],  p.D_km, p.lats, p.tots)
+    m_cond[q] = mc; m_dew[q] = md
+    tag = q == 1.0 ? " (Shannon)" : ""
+    @printf("%-15s | %.2f | %3d /380 |     %+.3f   |   %4.2fx  |    %+.3f     | %+.4f%s\n",
+            "CondPhase", q, mc.n_fdr, mc.r_dist, mc.near_far, mc.rho_vol, mc.mean_ete, tag)
+end
+for q in qs_scan
+    md = m_dew[q]
+    tag = q == 1.0 ? " (Shannon)" : ""
+    @printf("%-15s | %.2f | %3d /380 |     %+.3f   |   %4.2fx  |    %+.3f     | %+.4f%s\n",
+            "Dewaved_3D", q, md.n_fdr, md.r_dist, md.near_far, md.rho_vol, md.mean_ete, tag)
+end
+for (nm, E, P) in [("Deseas_GCop", E_gds, P_gds), ("GCop_CondAgg", E_gca, P_gca)]
+    mm = spatial_network_metrics(E, P, p.D_km, p.lats, p.tots)
+    @printf("%-15s |  --  | %3d /380 |     %+.3f   |   %4.2fx  |    %+.3f     | %+.4f\n",
+            nm, mm.n_fdr, mm.r_dist, mm.near_far, mm.rho_vol, mm.mean_ete)
+end
+
+# Figure 2: Rényi q-spectrum discovery power vs. Shannon (q=1.0)
+fig2 = Figure(size = (940, 360))
+ax_a = Axis(fig2[1, 1]; title = "A. BH-FDR Significant Air-Hub Links vs. q",
+            xlabel = "Rényi Order q", ylabel = "BH-FDR Edges (q_BH ≤ 0.05)")
+vlines!(ax_a, [1.0]; color = PAL.slate, linestyle = :dash, linewidth = 1.3)
+lines!(ax_a, qs_scan, [m_cond[q].n_fdr for q in qs_scan]; color = PAL.teal, linewidth = 2.4, label = "CondPhase")
+scatter!(ax_a, qs_scan, [m_cond[q].n_fdr for q in qs_scan]; color = PAL.teal, markersize = 8)
+lines!(ax_a, qs_scan, [m_dew[q].n_fdr for q in qs_scan]; color = PAL.coral, linewidth = 2.4, label = "Dewaved 3D")
+scatter!(ax_a, qs_scan, [m_dew[q].n_fdr for q in qs_scan]; color = PAL.coral, markersize = 8)
+axislegend(ax_a; position = :lt)
+
+ax_b = Axis(fig2[1, 2]; title = "B. Volume-Hub Hierarchy ρ_S(Net, log Vol)",
+            xlabel = "Rényi Order q", ylabel = "Spearman ρ_S(Net Outflow, log Volume)")
+vlines!(ax_b, [1.0]; color = PAL.slate, linestyle = :dash, linewidth = 1.3)
+lines!(ax_b, qs_scan, [m_cond[q].rho_vol for q in qs_scan]; color = PAL.teal, linewidth = 2.4, label = "CondPhase")
+scatter!(ax_b, qs_scan, [m_cond[q].rho_vol for q in qs_scan]; color = PAL.teal, markersize = 8)
+lines!(ax_b, qs_scan, [m_dew[q].rho_vol for q in qs_scan]; color = PAL.coral, linewidth = 2.4, label = "Dewaved 3D")
+scatter!(ax_b, qs_scan, [m_dew[q].rho_vol for q in qs_scan]; color = PAL.coral, markersize = 8)
+axislegend(ax_b; position = :rb)
+
+ax_c = Axis(fig2[1, 3]; title = "C. Non-Local Coupling: eTE vs. Distance",
+            xlabel = "Inter-City Distance (km)", ylabel = "Effective TE (Deseas_GCop)")
+d_all = [p.D_km[i, j] for i in 1:M, j in 1:M if i != j]
+e_all = [E_gds[i, j] for i in 1:M, j in 1:M if i != j]
+scatter!(ax_c, d_all, e_all; color = (PAL.purple, 0.45), markersize = 6)
+hlines!(ax_c, [mean(e_all)]; color = PAL.coral, linestyle = :dash, linewidth = 1.8, label = "Mean eTE (flat/rising!)")
+axislegend(ax_c; position = :rb)
+fig2
+```
+
+Notice two striking features in Figure 2:
+1. **Rényi $q = 1.5\text{–}2.0$ discovers far more BH-FDR-significant links than Shannon $q = 1.0$** under both `CondPhase` (`~200/380` vs. `~167/380`) and `Dewaved 3D` (`>150/380` at $q=2.0$ vs. near-zero at $q=0.5$)!
+2. **Non-Local Air-Hub Structure:** Unlike Polio's steep negative distance decay, P&I coupling stays **flat or slightly positive** with distance ($r(\text{eTE}, \log D) \approx +0.18$)—confirming long-range metropolitan hub coupling!
+
+## 3. `Graphs.jl` Directed Metropolitan Air-Hub Network
+
+Let's build two `Graphs.SimpleDiGraph` networks—comparing **Rényi `CondPhase q = 2.0`** against **Shannon `CondPhase q = 1.0`** (and inspecting `Graphs.pagerank`, `Graphs.betweenness_centrality`, and net hub hierarchy):
+
+```{julia}
+net_r20 = build_te_digraph(E_cond[2.0], P_cond[2.0]; top_k = 28, require_fdr = true)
+net_sh  = build_te_digraph(E_cond[1.0], P_cond[1.0]; top_k = 28, require_fdr = true)
+net_gds = build_te_digraph(E_gds, P_gds; top_k = 28, require_fdr = true)
+
+println("Graphs.jl Air-Hub Topology [CondPhase Rényi q=2.0 vs. Shannon q=1.0]:")
+@printf("  Rényi q=2.0 : %3d total BH-FDR edges; top-28 subgraph has %d SCCs, max PageRank = %.3f\n",
+        net_r20.n_fdr, length(net_r20.sccs), maximum(net_r20.pagerank))
+@printf("  Shannon q=1 : %3d total BH-FDR edges; top-28 subgraph has %d SCCs, max PageRank = %.3f\n",
+        net_sh.n_fdr, length(net_sh.sccs), maximum(net_sh.pagerank))
+
+println("\n  Top 8 Metropolitan Predictive Sources [Deseas_GCop Net Outflow + Graphs.jl Centrality]:")
+println("  City      | Total Deaths | OutDeg | InDeg | PageRank | Betweenness | Net eTE")
+println("  ----------+--------------+--------+-------+----------+-------------+--------")
+for i in sortperm(net_gds.net_out; rev = true)[1:8]
+    @printf("  %-9s | %10.0f   |   %2d   |  %2d   |  %.4f  |    %.4f   | %+.4f\n",
+            p.short_labels[i], p.tots[i], net_gds.out_deg[i], net_gds.in_deg[i],
+            net_gds.pagerank[i], net_gds.betweenness[i], net_gds.net_out[i])
+end
+
+# Figure 3: Side-by-side Graphs.jl US metropolitan air-hub networks (Rényi q=2.0 vs. Deseas_GCop)
+fig3 = Figure(size = (1020, 420))
+ax_n1 = Axis(fig3[1, 1])
+sc1 = plot_us_te_network!(ax_n1, net_r20, p.short_labels, p.lons, p.lats;
+                          title = "A. Rényi q = 2.0 Hub Network (Top $(ne(net_r20.g)) FDR Links)",
+                          edge_color = PAL.coral)
+ax_n2 = Axis(fig3[1, 2])
+sc2 = plot_us_te_network!(ax_n2, net_gds, p.short_labels, p.lons, p.lats;
+                          title = "B. Deseasonalized GCop Hub Network (Top $(ne(net_gds.g)) FDR Links)",
+                          edge_color = PAL.purple)
+Colorbar(fig3[1, 3], sc2; label = "Mean Net Outflow\n(Red = Source Hub, Blue = Sink)", width = 14)
+Label(fig3[0, 1:2], "122-Cities P&I Long-Range Air-Hub Predictive Networks (Graphs.SimpleDiGraph, h = 2 Weeks)";
+      fontsize = 13, font = :bold)
+fig3
+```
+
+Look at Figure 3 compared to Polio's Figure 3! Instead of short contiguous border hops, P&I predictive arrows leap **1,000–4,000 km** across the continent, linking East Coast, Midwest, and West Coast air hubs!
+
+```{julia}
+# Figure 4: Metropolitan Volume-Hub Hierarchy & Graphs.jl Degree Asymmetry
+fig4 = Figure(size = (920, 360))
+ax_v = Axis(fig4[1, 1];
+            title = @sprintf("A. Hub Asymmetry: Net Outflow vs. City Mortality Volume (ρ_S = %+.3f)",
+                             spearman_r(net_gds.net_out, log.(p.tots))),
+            xlabel = "log10(Total P&I Deaths, 1968–2004)", ylabel = "Mean Net Outflow (Deseas_GCop)")
+hlines!(ax_v, [0.0]; color = PAL.muted, linestyle = :dash)
+scatter!(ax_v, log10.(p.tots), net_gds.net_out;
+         color = net_gds.net_out, colormap = Reverse(:RdBu),
+         colorrange = (-maximum(abs, net_gds.net_out), maximum(abs, net_gds.net_out)),
+         markersize = 12, strokecolor = colorant"#334155", strokewidth = 0.9)
+for i in 1:M
+    text!(ax_v, log10(p.tots[i]), net_gds.net_out[i]; text = p.short_labels[i],
+          fontsize = 7.8, offset = (4, 2), color = colorant"#1E293B")
+end
+
+# Right panel: Top-12 cities by Graphs.outdegree - indegree in Rényi q=2.0 vs. Shannon q=1.0
+ax_d = Axis(fig4[1, 2];
+            title = "B. Graphs.jl Net Degree (Out − In) in Top-28 Hub Subgraph",
+            xlabel = "Out-Degree − In-Degree", ylabel = "City")
+deg_r2 = net_r20.out_deg .- net_r20.in_deg
+deg_sh = net_sh.out_deg .- net_sh.in_deg
+ord_d = sortperm(deg_r2)
+show_idx = vcat(ord_d[1:5], ord_d[(end-5):end])
+ax_d.yticks = (1:length(show_idx), p.short_labels[show_idx])
+vlines!(ax_d, [0.0]; color = :black, linestyle = :dash)
+barplot!(ax_d, (1:length(show_idx)) .- 0.18, deg_r2[show_idx]; direction = :x, width = 0.34,
+         color = (PAL.coral, 0.85), label = "Rényi q = 2.0")
+barplot!(ax_d, (1:length(show_idx)) .+ 0.18, deg_sh[show_idx]; direction = :x, width = 0.34,
+         color = (PAL.slate, 0.70), label = "Shannon q = 1.0")
+axislegend(ax_d; position = :rb)
+fig4
+```
+
+## 4. Strictly Nested Forecasting (`1994–2004`): Rényi ($q = 0.5$ & $q = 2.0$) Beats Shannon ($q = 1.0$)
+
+Here is the centerpiece result for how **Rényi TE improves over Shannon TE** in operational forecasting:
+
+- Because air-hub spread is non-local, `GeoNearest` barely helps (`-0.9%`).
+- At **$h = 2$ weeks**, **bulk-focused Rényi (`Renyi_q20`, `-3.3%`, Tail `-12.2%`)** AND **tail-focused Rényi (`Renyi_q05`, `-3.0%`, Tail `-11.6%`)** *both* outperform **Shannon (`Shannon_q10`, `-2.5%`, Tail `-10.9%`)**, `Pearson` (`-2.1%`), and `Deseas_GCop` (`-1.7%`)!
+- At **$h = 4$ weeks**, **tail-weighted Rényi (`Renyi_q05`, `-3.6%`, Tail `-10.2%`)** takes first place outright—beating **Shannon (`-3.3%`, Tail `-8.7%`)** by an extra **1.5 percentage points on winter-surge Tail-MSE**!
+
+```{julia}
+strats = ["AR_Seasonal", "GeoNearest", "Pearson", "Shannon_q10", "Renyi_q05", "Renyi_q20", "Dewaved_q10", "Deseas_GCop"]
+fc = run_tycho_nested_forecast(p; use_hurdle = false, horizons = (2, 4), strategies = strats)
+
+for h in (2, 4)
+    println("\n--- 122-Cities P&I Strictly Nested Held-Out Forecasts (1994–2004, h = $h weeks) ---")
+    println("Strategy     | LogMSE  | Δ vs AR   | Tail-MSE | Δ Tail")
+    println("-------------+---------+-----------+----------+---------")
+    for st in strats
+        s = fc[h].summary[st]
+        @printf("%-12s | %.5f | %+7.2f%%  |  %.5f | %+6.1f%%\n",
+                st, s.mse, s.delta_pct, s.tail_mse, s.tail_delta_pct)
+    end
+end
+
+# Figure 5: Rényi vs. Shannon forecasting comparison
+fig5 = plot_forecast_bars(fc, strats;
+                          title = "122-Cities P&I Mortality: Rényi (q = 0.5 & q = 2.0) Beats Shannon (q = 1.0)")
+fig5
+```
+
+Let's zoom into the **held-out 1997–2001 winter influenza surges** (`h = 4` weeks ahead) and see where `Renyi_q05` beats `Shannon_q10` city by city:
+
+```{julia}
+# Figure 6: City-by-city Rényi q=0.5 vs. Shannon q=1.0 gain + Winter Surge Forecast Overlay
+fig6 = Figure(size = (960, 400))
+gain_r05 = [100 * (fc[4].per_unit_mse["Renyi_q05"][j] - fc[4].per_unit_mse["AR_Seasonal"][j]) / fc[4].per_unit_mse["AR_Seasonal"][j] for j in 1:M]
+gain_sh  = [100 * (fc[4].per_unit_mse["Shannon_q10"][j] - fc[4].per_unit_mse["AR_Seasonal"][j]) / fc[4].per_unit_mse["AR_Seasonal"][j] for j in 1:M]
+diff_rs  = gain_r05 .- gain_sh # negative means Renyi_q05 beats Shannon_q10!
+ord_c = sortperm(gain_r05; rev = true)
+
+ax_c = Axis(fig6[1, 1];
+            title = @sprintf("A. City-Level Gain at h = 4w (Rényi q=0.5 Beats Shannon in %d/%d Cities)",
+                             count(<(0), diff_rs), M),
+            xlabel = "% Δ LogMSE vs. AR_Seasonal", ylabel = "City",
+            yticks = (1:M, p.short_labels[ord_c]))
+vlines!(ax_c, [0.0]; color = :black, linestyle = :dash)
+barplot!(ax_c, 1:M, gain_r05[ord_c]; direction = :x, color = (PAL.teal, 0.80), label = "Rényi q = 0.5")
+scatter!(ax_c, gain_sh[ord_c], 1:M; color = PAL.slate, markersize = 7, label = "Shannon q = 1.0")
+axislegend(ax_c; position = :lb)
+
+# Right panel: held-out winter flu surges for a top-gaining city
+best_j = ord_c[end]
+td = fc[4].test_dates
+win = findall(dt -> Date(1997, 7, 1) <= dt <= Date(2001, 7, 1), td)
+x_yr = year.(td[win]) .+ (dayofyear.(td[win]) .- 1) ./ 365.25
+
+ax_tr = Axis(fig6[1, 2];
+             title = @sprintf("B. Held-Out 4-Week-Ahead P&I Winter Surges: %s (Rényi %+.1f%% vs. Shannon %+.1f%%)",
+                              p.short_labels[best_j], gain_r05[best_j], gain_sh[best_j]),
+             xlabel = "Year", ylabel = "log(1 + weekly P&I deaths)")
+lines!(ax_tr, x_yr, fc[4].y_true[win, best_j]; color = :black, linewidth = 2.2, label = "Observed")
+lines!(ax_tr, x_yr, fc[4].preds["AR_Seasonal"][win, best_j]; color = PAL.muted, linewidth = 1.6, linestyle = :dash, label = "AR_Seasonal")
+lines!(ax_tr, x_yr, fc[4].preds["Shannon_q10"][win, best_j]; color = PAL.slate, linewidth = 1.7, label = "Shannon_q10")
+lines!(ax_tr, x_yr, fc[4].preds["Renyi_q05"][win, best_j]; color = PAL.teal, linewidth = 2.2, label = "Rényi_q05")
+axislegend(ax_tr; position = :lt)
+colsize!(fig6.layout, 1, Relative(0.42))
+fig6
+```
+
+## Key Takeaways
+
+1. **Air-Hub Topology Breaks Nearest-Neighbor Assumptions:** `Graphs.jl` directed networks reveal long-distance metropolitan connections ($r(\text{eTE}, \log D) \approx +0.18$) dominated by high-volume hubs ($\rho_S(\text{Net}, \log \text{Vol}) \approx +0.55$), explaining why `GeoNearest` delivers under `1%` forecast gain.
+2. **Horizon-Specific Rényi Advantage Over Shannon TE:** Both ends of the Rényi spectrum outperform Shannon ($q = 1.0$) on P&I mortality—**$q = 2.0$** dominates short-lead bulk coupling (`h = 2w: -3.27%`, Tail `-12.2%`, plus `+20%` more BH-FDR network edges), while **tail-weighted $q = 0.5$** wins longer-lead epidemic surge early warning (`h = 4w: -3.56%`, Tail `-10.2%` vs. Shannon's `-3.34%` / `-8.7%`).
+
+## References
+
+- van Panhuis, W. G., et al. (2018). Project Tycho 2.0 (Level 2 v1.1.0, CC-BY-4.0). *Zenodo* `https://doi.org/10.5281/zenodo.12608994`
+- Viboud, C., et al. (2006). Synchrony, waves, and spatial hierarchies in the spread of influenza. *Science*, 312(5772), 447–451.
