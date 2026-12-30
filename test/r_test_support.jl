@@ -18,7 +18,7 @@ function probe_r_reference(; required::Bool = get(ENV, "RTE_REQUIRE_R", "false")
         end
         return ok
     end
-    cmd = `Rscript -e "suppressPackageStartupMessages({library(RTransferEntropy); library(infotheo); library(boot)}); cat('OK\n')"`
+    cmd = `Rscript -e "suppressPackageStartupMessages({library(RTransferEntropy); library(infotheo); library(boot); library(BCT)}); cat('OK\n')"`
     ok = false
     try
         out = read(pipeline(cmd; stderr = devnull), String)

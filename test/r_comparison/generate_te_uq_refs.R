@@ -13,6 +13,7 @@ suppressPackageStartupMessages({
   library(RTransferEntropy)
   library(infotheo)
   library(boot)
+  library(BCT)
 })
 
 outdir <- "test/r_comparison"
@@ -308,5 +309,107 @@ write.csv(
 )
 
 cat("Generated all CRAN R reference fixtures in", outdir, "\n")
-cat("Packages:", sprintf("RTransferEntropy=%s, infotheo=%s, boot=%s\n",
-    packageVersion("RTransferEntropy"), packageVersion("infotheo"), packageVersion("boot")))
+
+# -------------------------------------------------------------------------
+# 5. Exact CRAN BCT 1.3 Reference Fixtures (CTW logML, MAP posterior, depth, leaves)
+# -------------------------------------------------------------------------
+set.seed(20260411)
+# Sequence 1: Ternary (A=3) persistent Markov-2 sequence (length 260)
+s_m2 <- integer(260); s_m2[1] <- 1L; s_m2[2] <- 2L
+for (t in 3:260) {
+  u <- runif(1)
+  s_m2[t] <- if (u < 0.60) ((s_m2[t - 2] %% 3L) + 1L) else sample.int(3L, 1L)
+}
+# Sequence 2: Binary (A=2) Markov-1 sequence (length 220)
+s_bin <- integer(220); s_bin[1] <- 1L
+for (t in 2:220) {
+  s_bin[t] <- if (runif(1) < 0.78) s_bin[t - 1] else (3L - s_bin[t - 1])
+}
+# Sequence 3: Real sx from ref_series.csv (length 520, A=3)
+write.csv(
+  data.frame(
+    idx = seq_len(260),
+    s_m2 = s_m2,
+    s_bin = c(s_bin, rep(NA_integer_, 40))
+  ),
+  file = file.path(outdir, "ref_bct_seqs.csv"), row.names = FALSE, quote = FALSE
+)
+
+bct_rows <- list()
+bct_specs <- list(
+  list(name = "s_m2",  seq = s_m2,  A = 3L, depths = c(1L, 2L, 3L), betas = c(0.5, 0.75)),
+  list(name = "s_bin", seq = s_bin, A = 2L, depths = c(1L, 2L, 3L), betas = c(0.5)),
+  list(name = "ref_sx", seq = sx,   A = 3L, depths = c(1L, 2L, 3L), betas = c(0.5, 0.75)),
+  list(name = "ref_sy", seq = sy,   A = 3L, depths = c(1L, 2L, 3L), betas = c(0.5, 0.75))
+)
+alpha_chars <- c("a", "b", "c")
+for (sp in bct_specs) {
+  str_seq <- paste(alpha_chars[sp$seq], collapse = "")
+  for (dp in sp$depths) {
+    for (bt in sp$betas) {
+      ctw_val <- CTW(str_seq, depth = dp, beta = bt)
+      bct_fit <- BCT(str_seq, depth = dp, beta = bt)
+      res <- bct_fit$Results
+      bct_rows[[length(bct_rows) + 1]] <- data.frame(
+        seq_name = sp$name, A = sp$A, depth = dp, beta = fmt17(bt),
+        ctw_log_ml = fmt17(ctw_val),
+        map_posterior = fmt17(res$posterior),
+        map_log_posterior = fmt17(res$log_posterior),
+        map_depth = res$max_depth,
+        map_n_leaves = res$number_leaves,
+        stringsAsFactors = FALSE
+      )
+    }
+  }
+}
+write.csv(do.call(rbind, bct_rows), file = file.path(outdir, "ref_bct_exact.csv"),
+          row.names = FALSE, quote = FALSE)
+
+# -------------------------------------------------------------------------
+# 6. Exact Block-BCa Reference (Leave-One-Block-Out Jackknife + Efron 1987 BCa)
+# -------------------------------------------------------------------------
+jvals_gcop <- numeric(nblk)
+for (g in seq_len(nblk)) {
+  wj <- ifelse(block_of_t == g, 0.0, 1.0)
+  jvals_gcop[g] <- weighted_gcop_r(gx, gy, NULL, wj, h = 1L)
+}
+gcop_bbb_draws <- as.numeric(d_df$gcop_uncond[1:20])
+te0_gcop <- weighted_gcop_r(gx, gy, NULL, rep(1.0, T_len), h = 1L)
+
+bca_r <- function(t0, draws, jvals, level = 0.95) {
+  B <- length(draws)
+  c_lt <- sum(draws < t0)
+  p_z0 <- if (c_lt == 0 || c_lt == B) (c_lt + 0.5) / (B + 1.0) else c_lt / B
+  z0 <- qnorm(max(1e-6, min(1.0 - 1e-6, p_z0)))
+  jbar <- mean(jvals)
+  diffs <- jbar - jvals
+  a_hat <- sum(diffs^3) / (6.0 * (sum(diffs^2))^1.5)
+  a_hat <- max(-0.5, min(0.5, a_hat))
+  a2 <- 0.5 * (1.0 - level)
+  zl <- qnorm(a2); zh <- qnorm(1.0 - a2)
+  q1 <- pnorm(z0 + (z0 + zl) / (1.0 - a_hat * (z0 + zl)))
+  q2 <- pnorm(z0 + (z0 + zh) / (1.0 - a_hat * (z0 + zh)))
+  q1 <- max(0.5 / B, min(1.0 - 0.5 / B, q1))
+  q2 <- max(0.5 / B, min(1.0 - 0.5 / B, q2))
+  list(lo = as.numeric(quantile(draws, q1, type = 7)),
+       hi = as.numeric(quantile(draws, q2, type = 7)),
+       z0 = z0, a = a_hat)
+}
+bca_g <- bca_r(te0_gcop, gcop_bbb_draws, jvals_gcop, level = 0.95)
+
+write.csv(
+  data.frame(block = seq_len(nblk), jval_gcop = fmt17(jvals_gcop)),
+  file = file.path(outdir, "ref_bca_jackknife.csv"), row.names = FALSE, quote = FALSE
+)
+write.csv(
+  data.frame(
+    te0_gcop = fmt17(te0_gcop),
+    bca_lo = fmt17(bca_g$lo), bca_hi = fmt17(bca_g$hi),
+    z0 = fmt17(bca_g$z0), a_hat = fmt17(bca_g$a)
+  ),
+  file = file.path(outdir, "ref_bca_exact.csv"), row.names = FALSE, quote = FALSE
+)
+
+cat("Packages:", sprintf("RTransferEntropy=%s, infotheo=%s, boot=%s, BCT=%s\n",
+    packageVersion("RTransferEntropy"), packageVersion("infotheo"),
+    packageVersion("boot"), packageVersion("BCT")))

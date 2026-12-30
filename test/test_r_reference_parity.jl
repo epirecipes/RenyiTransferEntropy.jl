@@ -218,11 +218,85 @@ else
         end
 
         # -----------------------------------------------------------------
-        # 5. Optional Live Rscript Cross-Check (when CRAN packages are present)
+        # 5. Exact CRAN BCT 1.3 Parity (CTW logML, MAP posterior, depth, leaves)
+        # -----------------------------------------------------------------
+        @testset "fit_bct & bct_log_marginal_likelihood vs CRAN BCT 1.3 (~1-4 ULP)" begin
+            bseq, _ = _read_simple_csv(joinpath(REFDIR, "ref_bct_seqs.csv"))
+            s_m2  = parse.(Int, bseq["s_m2"])
+            s_bin = parse.(Int, filter(v -> v != "NA", bseq["s_bin"]))
+            seq_map = Dict("s_m2" => s_m2, "s_bin" => s_bin, "ref_sx" => sx, "ref_sy" => sy)
+
+            bref, nb = _read_simple_csv(joinpath(REFDIR, "ref_bct_exact.csv"))
+            max_ulp_ml = 0.0
+            max_ulp_post = 0.0
+            for r in 1:nb
+                sname = bref["seq_name"][r]
+                A     = parse(Int, bref["A"][r])
+                dp    = parse(Int, bref["depth"][r])
+                bt    = parse(Float64, bref["beta"][r])
+                r_ml  = parse(Float64, bref["ctw_log_ml"][r])
+                r_mp  = parse(Float64, bref["map_posterior"][r])
+                r_mlp = parse(Float64, bref["map_log_posterior"][r])
+                r_md  = parse(Int, bref["map_depth"][r])
+                r_mlv = parse(Int, bref["map_n_leaves"][r])
+
+                m = fit_bct(seq_map[sname]; depth = dp, alphabet_size = A, beta = bt, alpha = 0.5)
+                ml_direct = bct_log_marginal_likelihood(seq_map[sname]; depth = dp, alphabet_size = A, beta = bt, alpha = 0.5)
+                @test ml_direct == m.log_marginal_likelihood
+
+                u_ml = _ulp_exact(m.log_marginal_likelihood, r_ml)
+                u_mp = _ulp_unit(m.map_posterior, r_mp)
+                max_ulp_ml = max(max_ulp_ml, u_ml)
+                max_ulp_post = max(max_ulp_post, u_mp)
+
+                @test u_ml <= 16.0
+                @test isapprox(m.log_marginal_likelihood, r_ml; atol = 1e-12, rtol = 1e-13)
+                @test isapprox(m.map_posterior, r_mp; atol = 1e-12, rtol = 1e-12)
+                @test isapprox(m.map_log_posterior, r_mlp; atol = 1e-12, rtol = 1e-12)
+                @test m.map_depth == r_md
+                @test m.map_n_leaves == r_mlv
+            end
+            @info @sprintf("CRAN BCT 1.3 parity (21 configs): CTW logML max=%.1f ULP, MAP post max=%.1f ULP",
+                           max_ulp_ml, max_ulp_post)
+        end
+
+        # -----------------------------------------------------------------
+        # 6. Exact Block-BCa Parity vs. R Efron (1987) Reference
+        # -----------------------------------------------------------------
+        @testset "block_bca_interval parity vs R stats (~1-12 ULP)" begin
+            jk_csv, nblk_r = _read_simple_csv(joinpath(REFDIR, "ref_bca_jackknife.csv"))
+            bca_csv, _     = _read_simple_csv(joinpath(REFDIR, "ref_bca_exact.csv"))
+            dr_csv, _      = _read_simple_csv(joinpath(REFDIR, "ref_weighted_draws.csv"))
+
+            r_jvals = parse.(Float64, jk_csv["jval_gcop"])
+            gx = rank_normal_scores(x); gy = rank_normal_scores(y)
+            bot = [clamp(div(t - 1, 52) + 1, 1, nblk_r) for t in 1:T]
+            j_jvals = [weighted_gcopula_te(gx, gy, nothing, [bot[t] == g ? 0.0 : 1.0 for t in 1:T]; h = 1, base = 2.0)
+                       for g in 1:nblk_r]
+            @test maximum(abs.(j_jvals .- r_jvals)) <= 1e-14
+
+            r_draws = parse.(Float64, dr_csv["gcop_uncond"][1:20])
+            t0 = weighted_gcopula_te(gx, gy, nothing, ones(Float64, T); h = 1, base = 2.0)
+            # Exact parity when given identical jackknife inputs (~1-4 ULP!)
+            jbca_exact = block_bca_interval(parse(Float64, bca_csv["te0_gcop"][1]), r_draws, r_jvals; level = 0.95)
+            @test _ulp_unit(jbca_exact.low,          parse(Float64, bca_csv["bca_lo"][1])) <= 4.0
+            @test _ulp_unit(jbca_exact.high,         parse(Float64, bca_csv["bca_hi"][1])) <= 4.0
+            @test _ulp_unit(jbca_exact.z0,           parse(Float64, bca_csv["z0"][1]))     <= 4.0
+            @test _ulp_unit(jbca_exact.acceleration, parse(Float64, bca_csv["a_hat"][1]))  <= 4.0
+            # End-to-end parity from Julia-computed jackknife values (tiny 1e-15 diffs in s3/s2^1.5 give ~21 ULP)
+            jbca = block_bca_interval(t0, r_draws, j_jvals; level = 0.95)
+            @test _ulp_unit(jbca.low,          parse(Float64, bca_csv["bca_lo"][1])) <= 32.0
+            @test _ulp_unit(jbca.high,         parse(Float64, bca_csv["bca_hi"][1])) <= 32.0
+            @test _ulp_unit(jbca.z0,           parse(Float64, bca_csv["z0"][1]))     <= 16.0
+            @test _ulp_unit(jbca.acceleration, parse(Float64, bca_csv["a_hat"][1]))  <= 32.0
+        end
+
+        # -----------------------------------------------------------------
+        # 7. Optional Live Rscript Cross-Check (RTransferEntropy & BCT 1.3)
         # -----------------------------------------------------------------
         if r_reference_available()
-            @testset "Live Rscript RTransferEntropy parity check" begin
-                # Fresh random discrete sequence tested live against RTransferEntropy
+            @testset "Live Rscript RTransferEntropy & BCT parity check" begin
+                # Fresh random discrete sequence tested live against RTransferEntropy & CRAN BCT
                 rng = MersenneTwister(2026)
                 n_live = 180
                 lx = rand(rng, 1:3, n_live)
@@ -232,17 +306,22 @@ else
                 end
                 sx_str = join(lx, ",")
                 sy_str = join(ly, ",")
-                r_code = "library(RTransferEntropy); sx<-c($(sx_str)); sy<-c($(sy_str)); " *
-                         "cat(sprintf('%.17g,%.17g,%.17g', " *
+                r_code = "suppressPackageStartupMessages({library(RTransferEntropy); library(BCT)}); " *
+                         "sx<-c($(sx_str)); sy<-c($(sy_str)); " *
+                         "s_ch <- paste(c('a','b','c')[sy], collapse=''); " *
+                         "cat(sprintf('%.17g,%.17g,%.17g,%.17g', " *
                          "RTransferEntropy:::calc_te_renyi(sy,1L,sx,1L,0.5), " *
                          "RTransferEntropy:::calc_te_shannon(sy,1L,sx,1L), " *
-                         "RTransferEntropy:::calc_te_renyi(sy,1L,sx,1L,2.0)))"
+                         "RTransferEntropy:::calc_te_renyi(sy,1L,sx,1L,2.0), " *
+                         "BCT::CTW(s_ch, depth=2L, beta=0.5)))"
                 out = strip(read(`Rscript -e $r_code`, String))
                 r_vals = parse.(Float64, split(out, ','))
-                for (qv, rv) in zip((0.5, 1.0, 2.0), r_vals)
+                for (qv, rv) in zip((0.5, 1.0, 2.0), r_vals[1:3])
                     jv, _ = raw_renyi_te(lx, ly; q = qv, h = 1, base = 2.0)
                     @test _ulp_unit(jv, rv) <= 16.0
                 end
+                j_ctw = bct_log_marginal_likelihood(ly; depth = 2, alphabet_size = 3, beta = 0.5)
+                @test _ulp_exact(j_ctw, r_vals[4]) <= 16.0
             end
         end
     end

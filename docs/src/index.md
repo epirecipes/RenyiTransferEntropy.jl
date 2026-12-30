@@ -24,6 +24,7 @@ using Associations
 - **Structured surrogate inference:** stratified `ConditionalShuffle` (default for $q \ne 1$ and `conditional_renyi_te`), period-locked `SeasonalShift` and calendar-aligned `BlockShuffle`, stationary `CircularShift`, `MarkovBlockBootstrap` (Dimpfl & Peter 2013), and direct-DFT `PhaseRandomize`.
 - **Confounding control & nowcasting primitives:** overlap-guarded `dewaved_series` / `dewaved_renyi_te`, bin-free regularized `gcopula_conditional_te`, exposure-weighted **Mack (1993)** chain-ladder MSEP (`mack_chain_ladder`), `regularized_chain_ladder`, `throughput_adjust`, `renewal_convolve`, and Hub probabilistic scoring rules (`score_wis`, `score_energy`, `score_presence`, `score_trend`).
 - **Forecasting & screening toolkit:** lag-aware $(q, h)$ scans (`target_lag` reporting-delay alignment), `screen_predictors`, `build_lagged_design`, `fit_ridge`, `fit_gam_ridge`, `fit_gbm`, and `evaluate_forecasts`.
+- **Nonparametric uncertainty & exact Bayesian Context Trees (`v0.4.0`):** `BlockBayesianBootstrap`, `SeasonBlockBootstrap`, `te_uncertainty` (auto pivotal CIs), `gcopula_te_uncertainty` (Ince 2017 `gcopula_bias`, Bartlett $N_{\text{eff}}$, `block_bca_interval`/`ci_bca`, BIC `pip`), exact variable-memory **Bayesian Context Trees** (`fit_bct`, `bct_log_marginal_likelihood`, Coupled Single-Tree `bct_te_uncertainty`), `pairwise_te_uncertainty`, and `uncertainty_screen_predictors`—verified to ~1–16 ULP against CRAN `RTransferEntropy`, `infotheo`, `boot`, and `BCT 1.3`.
 - **Zero external runtime dependencies** in the core package (Julia standard libraries only).
 
 ## Quick Start
@@ -43,4 +44,4 @@ res = renyi_te(
 )
 ```
 
-See the [Vignettes](vignettes.md) page for the complete 4-part, 13-notebook Quarto curriculum (including pre-vaccination UK measles spatial flows, five Project Tycho US surveillance case studies with `Graphs.jl` networks, and nonparametric uncertainty quantification with CRAN R reference parity) and the [API Reference](api.md) for all exported types and functions.
+See the [Vignettes](vignettes.md) page for the complete 4-part, 14-notebook Quarto curriculum (including pre-vaccination UK measles spatial flows, five Project Tycho US surveillance case studies with `Graphs.jl` networks, nonparametric uncertainty quantification, and exact Bayesian Context Trees with CRAN R reference parity) and the [API Reference](api.md) for all exported types and functions.

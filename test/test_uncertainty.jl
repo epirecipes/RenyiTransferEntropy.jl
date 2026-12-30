@@ -84,13 +84,13 @@ using RenyiTransferEntropy
         ya = seasonal_anomaly(y; period = 52.0, harmonics = 2)
         yi = seasonal_anomaly(y_indep; period = 52.0, harmonics = 2)
 
-        # Auto interval chooses :pivotal for q < 1 and :percentile for q >= 1
+        # Auto interval selects :pivotal across all discrete orders (Exp 17 calibration)
         u05 = te_uncertainty(xa, ya; q = 0.5, h = 1, method = BlockBayesianBootstrap(52),
                              n_draws = 120, rng = MersenneTwister(101))
         u10 = te_uncertainty(xa, ya; q = 1.0, h = 1, method = SeasonBlockBootstrap(52),
                              n_draws = 120, rng = MersenneTwister(101))
         @test u05.interval_method == :pivotal
-        @test u10.interval_method == :percentile
+        @test u10.interval_method == :pivotal
         @test u05.ci_low < u05.ci_high
         @test u10.ci_low < u10.ci_high
         @test u10.p_directional > 0.90
@@ -101,12 +101,14 @@ using RenyiTransferEntropy
                                  n_draws = 120, rng = MersenneTwister(101))
         @test u10.draws == u10_dup.draws
 
-        # Gaussian-copula UQ: high PIP and directional certainty on coupled pair; low PIP on independent pair
+        # Gaussian-copula UQ: high PIP, valid Block-BCa, and directional certainty on coupled pair; low PIP on independent pair
         gc_c = gcopula_te_uncertainty(xa, ya; h = 1, n_draws = 120, rng = MersenneTwister(202))
         gc_u = gcopula_te_uncertainty(xa, yi; h = 1, n_draws = 120, rng = MersenneTwister(202))
         @test gc_c.pip > 0.99
         @test gc_c.p_directional > 0.95
         @test gc_c.ci_fisher[1] > 0.0
+        @test gc_c.ci_bca[1] > 0.0 && gc_c.ci_bca[1] < gc_c.ci_bca[2]
+        @test isfinite(gc_c.bca_z0) && isfinite(gc_c.bca_acceleration)
         @test gc_c.te_bias_corrected < gc_c.te
         @test gc_u.pip < 0.50
 
@@ -149,5 +151,45 @@ using RenyiTransferEntropy
         sc_lcb = uncertainty_screen_predictors(Y, 2; mode = :lcb_renyi, q = 0.5, top_k = 2, h = 1,
                                                n_draws = 60, rng = MersenneTwister(306))
         @test sc_lcb.indices[1] == 1
+    end
+
+    @testset "Bayesian Context Trees (fit_bct & bct_te_uncertainty)" begin
+        # Variable-memory lag-2 coupling: Y_t depends on X_{t-2} and Y_{t-1}
+        rng = MersenneTwister(55)
+        T = 600
+        sx = Vector{Int}(undef, T); sy = Vector{Int}(undef, T); sz_null = rand(rng, 1:3, T)
+        sx[1] = 1; sx[2] = 2; sy[1] = 1; sy[2] = 2
+        for t in 3:T
+            sx[t] = rand(rng) < 0.45 ? sx[t - 1] : rand(rng, 1:3)
+            u = rand(rng)
+            sy[t] = u < 0.58 ? mod1(sx[t - 2] + 1, 3) : (u < 0.80 ? sy[t - 1] : rand(rng, 1:3))
+        end
+
+        m = fit_bct(sy; depth = 2)
+        @test m.alphabet_size == 3 && m.n_obs == T - 2
+        @test isfinite(m.log_marginal_likelihood) && 0.0 < m.map_posterior <= 1.0
+        @test_throws ArgumentError fit_bct([1, 2]; depth = 3)
+        @test_throws ArgumentError fit_bct([0, 1, 2]; depth = 1)
+
+        # Coupled BCT discovers lag-2 causal coupling with PIP ≈ 1.0 and positive CI
+        b_xy = bct_te_uncertainty(sx, sy; q = 1.0, h = 1, max_lag = 3, encoder = PreEncoded(),
+                                  n_draws = 150, bidirectional = true, rng = MersenneTwister(401))
+        @test b_xy.log_bf10 > 15.0
+        @test b_xy.pip > 0.9999
+        @test b_xy.ci_low > 0.15 && b_xy.ci_low < b_xy.te_mean < b_xy.ci_high
+        @test b_xy.reverse_pip < 0.95
+        @test b_xy.p_directional > 0.95
+
+        # Rényi q = 0.5 BCT works cleanly and stays finite
+        b_q05 = bct_te_uncertainty(sx, sy; q = 0.5, h = 1, max_lag = 2, encoder = PreEncoded(),
+                                   n_draws = 100, bidirectional = false, rng = MersenneTwister(402))
+        @test isfinite(b_q05.te_mean) && b_q05.ci_low < b_q05.ci_high
+
+        # Independent noise yields no evidence for coupling (nested BCT BF ≈ 1 => log_bf10 near 0, PIP << 0.95)
+        b_null = bct_te_uncertainty(sz_null, sy; q = 1.0, h = 1, max_lag = 2, encoder = PreEncoded(),
+                                    n_draws = 100, bidirectional = false, rng = MersenneTwister(403))
+        @test b_null.log_bf10 < 1.0
+        @test b_null.pip < 0.75
+        @test b_null.te_mean < 0.05
     end
 end

@@ -12,10 +12,10 @@ Standard transfer entropy software tests only the sharp null hypothesis $H_0: T^
 2. **Directional certainty:** Given two strongly coupled locations, what is $P(T^R_{i \to j} > T^R_{j \to i} \mid \text{data})$—is `TX → OK` genuinely unidirectional while `GA ↔ AL` is reciprocal?
 3. **Topology & forecast stability:** How stable are `Graphs.jl` network edges across epidemic seasons, and does weighting spatial forecast predictors by their **Bayesian Posterior Inclusion Probability (`PIP`)** outperform hard top-$K$ screening?
 
-Crucially, `RenyiTransferEntropy.jl v0.3.0` answers all three **without assuming a parametric epidemic model**, preserving TE's model-free appeal via:
+Crucially, `RenyiTransferEntropy.jl` (`v0.3.0+`) answers all three **without assuming a parametric epidemic model**, preserving TE's model-free appeal via:
 
-- **`BlockBayesianBootstrap(52)` & `SeasonBlockBootstrap(52)`** (`te_uncertainty`, `pairwise_te_uncertainty`) with **automatic bias-corrected pivotal intervals for $q < 1$**;
-- **Semiparametric Gaussian-copula uncertainty** (`gcopula_te_uncertainty`) combining **Bartlett/Newey–West score-residual $N_{\text{eff}}$**, exact **Ince et al. (2017) digamma bias correction** (`gcopula_bias`), analytic Fisher-$z$ intervals, and unit-information BIC **Posterior Inclusion Probabilities (`pip`)**; and
+- **`BlockBayesianBootstrap(52)` & `SeasonBlockBootstrap(52)`** (`te_uncertainty`, `pairwise_te_uncertainty`) with **automatic bias-corrected pivotal intervals** across discrete Rényi orders (see also Vignette 14 for `Block-BCa` and exact variable-memory Bayesian Context Trees);
+- **Semiparametric Gaussian-copula uncertainty** (`gcopula_te_uncertainty`) combining **Bartlett/Newey–West score-residual $N_{\text{eff}}$**, exact **Ince et al. (2017) digamma bias correction** (`gcopula_bias`), analytic Fisher-$z$ intervals, **`Block-BCa` (`ci_bca`)**, and unit-information BIC **Posterior Inclusion Probabilities (`pip`)**; and
 - **Uncertainty-aware screening** (`uncertainty_screen_predictors`).
 
 ## 1. Cross-Language Numerical Parity vs. CRAN `RTransferEntropy`, `infotheo` & `boot`
@@ -107,7 +107,7 @@ Every deterministic TE functional (`q = 0.25..3.0`), conditional TE, rank-normal
 
 ## 2. Why Tail-Weighted Rényi TE ($q < 1$) Needs Bias-Corrected Pivotal Intervals
 
-When $q < 1$, the Jizba escort distribution amplifies sparse tail bins, introducing **positive finite-sample bias** ($\mathbb{E}[\hat{T}^R(0.5)] > T^R(0.5)$). Naive percentile bootstrap intervals inherit *twice* this upward shift, causing severe under-coverage (`26%–28%` in Exp 16!). By default (`interval = :auto`), `te_uncertainty` automatically uses **bias-corrected pivotal intervals** (`2*te - q_{0.975}`, `2*te - q_{0.025}`) for $q < 1$ and percentile intervals for $q \ge 1$:
+When $q < 1$, the Jizba escort distribution amplifies sparse tail bins, introducing **positive finite-sample bias** ($\mathbb{E}[\hat{T}^R(0.5)] > T^R(0.5)$), and even at $q \ge 1$ finite-sample histogram plug-in TE retains upward bias. Naive percentile bootstrap intervals inherit *twice* this upward shift, causing severe under-coverage (`26%–28%` at $q=0.5$ in Exp 16!). By default (`interval = :auto` in `v0.4.0`), `te_uncertainty` automatically uses **bias-corrected pivotal intervals** (`2*te - q_{0.975}`, `2*te - q_{0.025}`) across all discrete orders (yielding `86%–93%` calibrated coverage in Exp 17; see Vignette 14):
 
 ```{julia}
 # Illustrate posterior/bootstrap distributions across q = 0.5, 1.0, 2.0 on the coupled seasonal reference series
@@ -126,8 +126,8 @@ println("  ", ug)
 fig2 = Figure(size = (940, 360))
 for (idx, (u, ttl, col)) in enumerate([
     (u05, "A. Rényi q = 0.5 (Auto: Pivotal CI)", PAL.teal),
-    (u10, "B. Shannon q = 1.0 (Auto: Percentile CI)", PAL.slate),
-    (u20, "C. Rényi q = 2.0 (Auto: Percentile CI)", PAL.coral),
+    (u10, "B. Shannon q = 1.0 (Auto: Pivotal CI)", PAL.slate),
+    (u20, "C. Rényi q = 2.0 (Auto: Pivotal CI)", PAL.coral),
 ])
     ax = Axis(fig2[1, idx]; title = ttl, xlabel = "TE (bits)", ylabel = idx == 1 ? "Bootstrap Density" : "")
     hist!(ax, u.draws; bins = 24, normalization = :pdf, color = (col, 0.35), strokecolor = col, strokewidth = 0.8)

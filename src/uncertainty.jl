@@ -99,6 +99,9 @@ struct GCopulaUncertaintyResult
     ci_fisher::Tuple{Float64, Float64}
     ci_bootstrap::Tuple{Float64, Float64}
     ci_pivotal::Tuple{Float64, Float64}
+    ci_bca::Tuple{Float64, Float64}
+    bca_z0::Float64
+    bca_acceleration::Float64
     se::Float64
     level::Float64
     h::Int
@@ -655,6 +658,58 @@ function _sample_block_weights!(
     return w_time
 end
 
+"""
+    block_bca_interval(te_hat::Real, draws::AbstractVector{<:Real},
+                       jackknife_vals::AbstractVector{<:Real}; level::Real=0.95)
+        -> NamedTuple{(:low, :high, :z0, :acceleration)}
+
+Compute Efron's (1987) Bias-Corrected and Accelerated (BCa) confidence interval using
+bootstrap replications `draws` and leave-one-block-out jackknife estimates `jackknife_vals`.
+
+Note (Exp 17): Block-BCa improves coverage and sharpness over raw percentile intervals on
+low-bias continuous estimators such as `gcopula_te_uncertainty`, whereas on strongly
+upward-biased discrete TE (`te_uncertainty`) basic `:pivotal` intervals are preferred
+because BCa cannot extrapolate below `minimum(draws)`.
+"""
+function block_bca_interval(
+    te_hat::Real,
+    draws::AbstractVector{<:Real},
+    jackknife_vals::AbstractVector{<:Real};
+    level::Real=0.95,
+)
+    th = Float64(te_hat)
+    lvl = Float64(level)
+    (0.0 < lvl < 1.0) || throw(ArgumentError("level must lie strictly in (0, 1)."))
+    fin = Float64[Float64(v) for v in draws if isfinite(v)]
+    jfin = Float64[Float64(v) for v in jackknife_vals if isfinite(v)]
+    (isempty(fin) || length(jfin) < 3 || !isfinite(th)) &&
+        return (low = NaN, high = NaN, z0 = NaN, acceleration = NaN)
+
+    B = length(fin)
+    c_lt = count(<(th), fin)
+    p_z0 = (c_lt == 0 || c_lt == B) ? (c_lt + 0.5) / (B + 1.0) : c_lt / B
+    z0 = _norminvcdf_acklam(clamp(p_z0, 1e-6, 1.0 - 1e-6))
+
+    jbar = mean(jfin)
+    diffs = jbar .- jfin
+    s2 = sum(abs2, diffs)
+    s3 = sum(d -> d * d * d, diffs)
+    a_hat = s2 > 1e-30 ? clamp(s3 / (6.0 * s2^1.5), -0.5, 0.5) : 0.0
+
+    α2 = 0.5 * (1.0 - lvl)
+    z_lo = _norminvcdf_acklam(α2)
+    z_hi = _norminvcdf_acklam(1.0 - α2)
+    d_lo = 1.0 - a_hat * (z0 + z_lo)
+    d_hi = 1.0 - a_hat * (z0 + z_hi)
+    q1 = d_lo > 1e-6 ? _norm_cdf_exact(z0 + (z0 + z_lo) / d_lo) : 0.0
+    q2 = d_hi > 1e-6 ? _norm_cdf_exact(z0 + (z0 + z_hi) / d_hi) : 1.0
+    q1 = clamp(q1, 0.5 / B, 1.0 - 0.5 / B)
+    q2 = clamp(q2, 0.5 / B, 1.0 - 0.5 / B)
+    if q1 > q2; q1, q2 = q2, q1; end
+
+    return (low = quantile(fin, q1), high = quantile(fin, q2), z0 = z0, acceleration = a_hat)
+end
+
 function _compute_intervals(te_hat::Float64, draws::AbstractVector{Float64}, level::Float64)
     fin = filter(isfinite, draws)
     isempty(fin) && return ((NaN, NaN), (NaN, NaN), NaN, NaN)
@@ -682,9 +737,10 @@ directional probability `P(T^R_{X→Y}(q) > T^R_{Y→X}(q))` for discrete Rényi
 Rényi when `z !== nothing`) Transfer Entropy using aligned seasonal block resampling
 (`BlockBayesianBootstrap` or `SeasonBlockBootstrap`).
 
-- `interval = :auto` selects bias-corrected `:pivotal` intervals for `q < 1.0` (which corrects
-  sparse-tail upward bias where naive percentile intervals under-cover) and `:percentile` for
-  `q >= 1.0`. Both `ci_percentile` and `ci_pivotal` are always returned.
+- `interval = :auto` selects bias-corrected `:pivotal` intervals across all discrete Rényi orders
+  (Exp 17 showed `:pivotal` achieves 86%–93% coverage across `q = 0.5, 1.0, 2.0`, outperforming
+  both raw `:percentile` and `:bca` on finite-sample upward-biased discrete TE). Both
+  `ci_percentile` and `ci_pivotal` are always returned.
 """
 function te_uncertainty(
     x::AbstractVector,
@@ -793,7 +849,7 @@ function te_uncertainty(
     end
 
     ci_pct, ci_piv, se, bias = _compute_intervals(te_hat, draws, lvl)
-    use_method = interval == :auto ? (qf < 1.0 ? :pivotal : :percentile) : interval
+    use_method = interval == :auto ? :pivotal : interval
     ci_lo, ci_hi = use_method == :pivotal ? ci_piv : ci_pct
 
     net_te = bidirectional ? (te_hat - rev_te) : NaN
@@ -885,6 +941,7 @@ function gcopula_te_uncertainty(
     if nv < 12 || !isfinite(te_hat)
         return GCopulaUncertaintyResult(
             te_hat, NaN, NaN, NaN, NaN, NaN, NaN, (NaN, NaN), (NaN, NaN), (NaN, NaN),
+            (NaN, NaN), NaN, NaN,
             NaN, lvl, h, nv, nblk, n_draws, rev_te, NaN, (NaN, NaN), NaN, fill(NaN, n_draws),
         )
     end
@@ -948,6 +1005,17 @@ function gcopula_te_uncertainty(
     end
 
     ci_pct, ci_piv, se, _ = _compute_intervals(te_hat, draws, lvl)
+    # Leave-one-season-block-out jackknife for Block-BCa (only nblk evaluations!)
+    jvals = Vector{Float64}(undef, nblk)
+    w_jack = Vector{Float64}(undef, T)
+    for g in 1:nblk
+        @inbounds for t in 1:T
+            w_jack[t] = (block_of_t[t] == g) ? 0.0 : 1.0
+        end
+        jvals[g] = weighted_gcopula_te(gx, gy, gz, w_jack; h=h, target_lag=target_lag, base=bf, regularization=regularization)
+    end
+    bca = block_bca_interval(te_hat, draws, jvals; level=lvl)
+
     net_te = bidirectional ? (te_hat - rev_te) : NaN
     if bidirectional
         fin_net = filter(isfinite, net_draws)
@@ -961,6 +1029,7 @@ function gcopula_te_uncertainty(
 
     return GCopulaUncertaintyResult(
         te_hat, te_bc, ρ, κ, n_eff, log_bf10, pip, ci_fisher, ci_pct, ci_piv,
+        (bca.low, bca.high), bca.z0, bca.acceleration,
         se, lvl, h, nv, nblk, n_draws, rev_te, net_te, net_ci, p_dir, draws,
     )
 end
