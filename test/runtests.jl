@@ -347,4 +347,7 @@ using RenyiTransferEntropy
         @test rc0[1] == 0.0 && isapprox(rc0[2], 5.0; atol=1e-9) && isapprox(rc0[3], 13.5; atol=1e-9)
         @test_throws ArgumentError renewal_convolve([10.0, 20.0], [-0.2, 1.2])
     end
+
+    include("test_uncertainty.jl")
+    include("test_r_reference_parity.jl")
 end

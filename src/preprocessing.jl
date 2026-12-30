@@ -204,13 +204,70 @@ function zscore_fit_transform(X_train::AbstractMatrix{<:Real}, X_test::AbstractM
     return Ztr, Zte, μ, σ
 end
 
+# Pure-stdlib IEEE-754 full-precision erf(x) and erfc(x) for x >= 0 (~1-2 ULP)
+function _erf_pos(x::Float64)
+    x2 = x * x
+    term = x
+    s = x
+    n = 1
+    while true
+        term *= (2.0 * x2) / (2.0 * n + 1.0)
+        s_new = s + term
+        (s_new == s || n > 200) && break
+        s = s_new
+        n += 1
+    end
+    return (2.0 / sqrt(pi)) * exp(-x2) * s
+end
+
+function _erfc_pos(x::Float64)
+    if x < 1.5
+        return 1.0 - _erf_pos(x)
+    else
+        # Laplace continued fraction for erfc(x):
+        # erfc(x) = (exp(-x^2) / sqrt(π)) * (1 / (x + (1/2)/(x + 1/(x + (3/2)/(x + ...)))))
+        # Evaluated via modified Lentz algorithm
+        tiny = 1e-300
+        f = x
+        C = f
+        D = 0.0
+        for k in 1:200
+            a_k = 0.5 * k
+            D = x + a_k * D
+            D == 0.0 && (D = tiny)
+            C = x + a_k / C
+            C == 0.0 && (C = tiny)
+            D = 1.0 / D
+            Δ = C * D
+            f *= Δ
+            abs(Δ - 1.0) <= 1e-16 && break
+        end
+        return exp(-x * x) / (sqrt(pi) * f)
+    end
+end
+
+# Exact normal CDF Φ(x) in pure stdlib (~1-2 ULP across the full double-precision range)
+@inline function _norm_cdf_exact(x::Float64)
+    if x >= 0.0
+        return 1.0 - 0.5 * _erfc_pos(x * 0.70710678118654752440)
+    else
+        return 0.5 * _erfc_pos(-x * 0.70710678118654752440)
+    end
+end
+
 """
     _norminvcdf_acklam(p::Float64) -> Float64
 
-Accurate rational approximation (Acklam) to the standard normal inverse CDF Φ⁻¹(p).
+Full IEEE-754 double-precision (~1-2 ULP) standard normal inverse CDF Φ⁻¹(p):
+Acklam's rational approximation refined with one Halley step using pure-stdlib `erfc`.
 """
 function _norminvcdf_acklam(p::Float64)
-    p = clamp(p, 1e-12, 1.0 - 1e-12)
+    p = clamp(p, 1e-15, 1.0 - 1e-15)
+    p == 0.5 && return 0.0
+    # Antisymmetry Φ⁻¹(p) = -Φ⁻¹(1 - p) avoids cancellation near p = 1
+    if p > 0.5
+        return -_norminvcdf_acklam(1.0 - p)
+    end
     a = (-3.969683028665376e+01,  2.209460984245205e+02, -2.759285104469687e+02,
           1.383577518672690e+02, -3.066479806614716e+01,  2.506628277459239e+00)
     b = (-5.447609879822406e+01,  1.615858368580409e+02, -1.556989798598866e+02,
@@ -220,21 +277,25 @@ function _norminvcdf_acklam(p::Float64)
     d = ( 7.784695709041462e-03,  3.224671290700398e-01,  2.445134137142996e+00,
           3.754408661907416e+00)
     plow = 0.02425
-    phigh = 1.0 - plow
-    if p < plow
+    x = if p < plow
         q = sqrt(-2.0 * log(p))
-        return (((((c[1]*q + c[2])*q + c[3])*q + c[4])*q + c[5])*q + c[6]) /
-               ((((d[1]*q + d[2])*q + d[3])*q + d[4])*q + 1.0)
-    elseif p <= phigh
+        (((((c[1]*q + c[2])*q + c[3])*q + c[4])*q + c[5])*q + c[6]) /
+        ((((d[1]*q + d[2])*q + d[3])*q + d[4])*q + 1.0)
+    else
         q = p - 0.5
         r = q * q
-        return (((((a[1]*r + a[2])*r + a[3])*r + a[4])*r + a[5])*r + a[6]) * q /
-               (((((b[1]*r + b[2])*r + b[3])*r + b[4])*r + b[5])*r + 1.0)
-    else
-        q = sqrt(-2.0 * log(1.0 - p))
-        return -(((((c[1]*q + c[2])*q + c[3])*q + c[4])*q + c[5])*q + c[6]) /
-                ((((d[1]*q + d[2])*q + d[3])*q + d[4])*q + 1.0)
+        (((((a[1]*r + a[2])*r + a[3])*r + a[4])*r + a[5])*r + a[6]) * q /
+        (((((b[1]*r + b[2])*r + b[3])*r + b[4])*r + b[5])*r + 1.0)
     end
+    # Single Halley refinement step on lower tail (x < 0):
+    # Near p = 0.5 (p >= 0.25), use erf directly to avoid catastrophic cancellation in 0.5 - 0.5*erf.
+    e = if p >= 0.25
+        (0.5 - p) - 0.5 * _erf_pos(-x * 0.70710678118654752440)
+    else
+        0.5 * _erfc_pos(-x * 0.70710678118654752440) - p
+    end
+    u = e * sqrt(2.0 * pi) * exp(0.5 * x * x)
+    return x - u / (1.0 + 0.5 * x * u)
 end
 
 """

@@ -8,11 +8,16 @@ using Statistics
 export AbstractEncoder, QuantileBins, UniformBins, HurdleBins, OrdinalPattern, PreEncoded
 export AbstractSurrogate, IIDShuffle, ConditionalShuffle, MarkovBlockBootstrap
 export CircularShift, SeasonalShift, BlockShuffle, PhaseRandomize
+export AbstractBootstrap, SeasonBlockBootstrap, BlockBayesianBootstrap
 export TEResult, QHProfile, ScreeningRow, PairwiseTEResult
+export TEUncertaintyResult, GCopulaUncertaintyResult, PairwiseUncertaintyResult
 
 export encode, fit_edges, apply_edges
-export renyi_entropy, raw_renyi_te, raw_conditional_renyi_te
+export renyi_entropy, weighted_renyi_entropy, raw_renyi_te, raw_conditional_renyi_te
+export weighted_renyi_te, weighted_gcopula_te
 export renyi_te, conditional_renyi_te, dewaved_renyi_te, gcopula_conditional_te, associations_renyi_te
+export bartlett_ess_ratio, gcopula_bias
+export te_uncertainty, gcopula_te_uncertainty, pairwise_te_uncertainty, uncertainty_screen_predictors
 export generate_surrogate
 export growth_rate, log1p_diff, seasonal_anomaly, harmonic_phase, rolling_mean, rolling_std
 export causal_ffill_impute, zscore_fit_transform, rank_normal_scores, dewaved_series, renewal_convolve
@@ -30,6 +35,7 @@ include("entropy.jl")
 include("surrogates.jl")
 include("preprocessing.jl")
 include("transfer_entropy.jl")
+include("uncertainty.jl")
 include("scanning.jl")
 include("forecasting.jl")
 include("nowcasting.jl")

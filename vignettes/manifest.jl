@@ -1,5 +1,5 @@
 #!/usr/bin/env julia
-# Single-source manifest for the RenyiTransferEntropy.jl 4-part, 12-vignette curriculum.
+# Single-source manifest for the RenyiTransferEntropy.jl 4-part, 13-vignette curriculum.
 # Running `julia vignettes/manifest.jl` validates file presence and regenerates
 # `vignettes/index.qmd` (and `docs/src/vignettes.md` when docs/src/ exists).
 
@@ -131,6 +131,13 @@ const VIGNETTE_PARTS = [
                 "12 US cities × 4 concurrent diseases (1920–1945): `Graphs.jl` seasonal falsification cliff (IIDShuffle 12/12 collapsed by CondPhase q=0.5 & BlockShuffle(52)), 12-city spatial positive control, forecasting falsification, and 5-panel Rényi vs. Shannon guide",
                 "2, 3, 4, 8, 9, 10, 11",
             ),
+            VignetteEntry(
+                13,
+                "13_nonparametric_uncertainty_and_reference_parity",
+                "Nonparametric Uncertainty Bounds, Directional Probabilities & R Reference Parity",
+                "`BlockBayesianBootstrap`, `SeasonBlockBootstrap`, `te_uncertainty` (auto pivotal CI for q<1), `gcopula_te_uncertainty` (`bartlett_ess_ratio`, Ince 2017 `gcopula_bias`, Fisher-z & BIC `pip`), `pairwise_te_uncertainty`, `uncertainty_screen_predictors`, and ~1–16 ULP parity vs. CRAN `RTransferEntropy`, `infotheo` & `boot`",
+                "1, 3, 4, 8, 9",
+            ),
         ],
     ),
 ]
@@ -144,6 +151,7 @@ const MATURITY_TABLE = """
 | Discretization & Surrogates (`QuantileBins`, `HurdleBins`, `OrdinalPattern`, `ConditionalShuffle`, `SeasonalShift`, `BlockShuffle`, `CircularShift`, `PhaseRandomize`) | 1–3, 6 | Zero-inflated hurdle encoding, stratified conditional-permutation nulls (`q != 1` & conditional TE), and calendar-aligned seasonal nulls |
 | Macro-Wave Confounding Control (`dewaved_series`, `dewaved_renyi_te`, `rank_normal_scores`, `gcopula_conditional_te`) | 3, 6–7 | Overlap-guarded (`smooth_window <= h`) 3D de-waving and regularized bin-free Gaussian-copula conditional TE |
 | Forecasting, Nowcasting & Proper Scoring (`screen_predictors`, `fit_ridge`, `fit_gam_ridge`, `fit_gbm`, `mack_chain_ladder`, `regularized_chain_ladder`, `throughput_adjust`, `renewal_convolve`, `score_wis`, `score_energy`) | 4–7 | Strictly causal lag-aligned design builders, exposure-weighted Mack (1993) triangle MSEP, and Hub probabilistic scoring rules |
+| Nonparametric Uncertainty & Bayesian Edge PIPs (`BlockBayesianBootstrap`, `SeasonBlockBootstrap`, `te_uncertainty`, `gcopula_te_uncertainty`, `pairwise_te_uncertainty`, `uncertainty_screen_predictors`) | 13 | Pure-stdlib coherent seasonal block bootstrap, auto-pivotal CIs for \$q < 1\$, Ince (2017) digamma bias, Bartlett \$N_{\\text{eff}}\$ Fisher-\$z\$ & BIC edge PIPs; verified to ~1–16 ULP vs. CRAN `RTransferEntropy`/`infotheo`/`boot` |
 | Optional `Associations.jl` Extension (`associations_renyi_te`) | 5 | Zero-cost weak-dependency extension (`ext/AssociationsExt.jl`) bridging gap-preserving continuous \$k\$-NN and binning CMI estimators |
 
 ## Which Estimator or Conditioning Strategy Should I Use?

@@ -36,10 +36,11 @@ license: MIT
 * [H13: De-Waved RTE, Bin-Free Gaussian-Copula Conditional TE, and Lag-3 Nowcast-Bridging on NHS-EAD](hypotheses/h13-nhs-ead-dewaved-gcopula.md) - Do de-waved RTE, bin-free Gaussian-copula conditional TE, and lag-3 operational nowcasting separate acute hospital triggers from winter co-seasonality and improve NHS-EAD forecasts?
 * [H14: Predictive Spatial Flows, CCS Hierarchy, and Out-of-Sample Forecasting in UK Measles](hypotheses/h14-uk-measles-spatial-rte.md) - Does RTE recover the Grenfell–Bjørnstad CCS hub hierarchy and gravity-model distance decay in `panelPomp::uk_measles`, distinguish exogenous seasonality from endogenous-mediator conditioning, and improve spatial forecasts and fadeout re-introduction?
 * [H15: Cross-Disease RTE Suitability Survey Across Project Tycho Level 2](hypotheses/h15-tycho-rte-survey.md) - Which Project Tycho US disease panels (Poliomyelitis, Pneumonia & Influenza, Smallpox, Hepatitis A, Scarlet Fever, Measles, and within-city multi-pathogen series) provide the strongest spatial flow and strictly nested forecasting benchmarks for RTE?
+* [H16: Nonparametric Uncertainty Bounds, Directional Probabilities, and Flow-Weighted Forecasting for Rényi TE](hypotheses/h16-nonparametric-te-uncertainty.md) - Do fully nonparametric bootstrap, Block Bayesian Bootstrap, tempered Dirichlet, and Gaussian-copula PIP bounds yield calibrated coverage, directional/topology uncertainty, structural-break diagnostics, and improved out-of-sample forecasting?
 
 # Experiments
 
-* [Experiments Index](experiments/index.md) - Fifteen reproducible hypothesis-driven experiments stored under `/experiments/`.
+* [Experiments Index](experiments/index.md) - Sixteen reproducible hypothesis-driven experiments stored under `/experiments/`.
 
 # Findings
 

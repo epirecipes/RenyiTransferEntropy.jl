@@ -1,0 +1,10 @@
+kind,q,source_pkg,te_xy_bits,te_yx_bits
+uncond_h1,0.25,RTransferEntropy::calc_te_renyi,0.13595800695531007,0.13123902893981082
+uncond_h1,0.5,RTransferEntropy::calc_te_renyi,0.1224169337771869,0.056676778506837416
+uncond_h1,0.75,RTransferEntropy::calc_te_renyi,0.12733061606011786,0.032676704704570132
+uncond_h1,1,RTransferEntropy::calc_te_shannon,0.13869338168196332,0.033239908991017461
+uncond_h1,1.5,RTransferEntropy::calc_te_renyi,0.16407534779396735,0.05886327685143123
+uncond_h1,2,RTransferEntropy::calc_te_renyi,0.18535582652155533,0.086951049632153291
+uncond_h1,3,RTransferEntropy::calc_te_renyi,0.21213182928191218,0.12253772576970648
+infotheo_uncond_h1,1,infotheo::condinformation,0.13869338168196324,0.03323990899101685
+infotheo_cond_h1,1,infotheo::condinformation,0.101909719258793,0.037088888188694803
