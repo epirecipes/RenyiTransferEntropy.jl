@@ -1,0 +1,172 @@
+---
+title: "16. Compositional Arimoto–Rényi TE & Analytical Uncertainty Quantification"
+subtitle: "Exact Hierarchical Telescoping, Blackwell Garbling, Order-q PID, Coarse-Graining Tail Shifts, Influence Functions, Generalized Wilks Nulls, Phase-Split BCT, Confounder Bounds & Anytime-Valid E-Processes"
+---
+
+This vignette introduces the **compositional** and **analytical uncertainty quantification** tools added in `RenyiTransferEntropy.jl v0.8.0`. Building on Arimoto–Rényi transfer entropy (`arimoto_te`) and Coupled Single-Tree Bayesian Context Trees (`bct_te_uncertainty`), we demonstrate:
+
+1. **Exact non-negative hierarchical telescoping** (`hierarchical_arimoto_decomposition`) peeling national, regional, and local contributions across $q > 0$;
+2. **Blackwell source-garbling monotonicity** (`blackwell_garbling_ratio`) and empirical strong data-processing contraction;
+3. **Disjoint temporal coarse-graining** (`coarse_grain_blocks`, `coarse_grain_spectrum`) tracking zero-inflation, kurtosis, and tail-to-bulk dominance shifts;
+4. **Arimoto–Rényi Partial Information Decomposition** (`arimoto_pid`, `arimoto_pid_order2`) separating redundancy, unique information, and synergy;
+5. **Exact influence functions, generalized Miller–Madow bias, and surrogate-free generalized Wilks boundary $p$-values** (`arimoto_influence_uq`);
+6. **Phase-split exact multi-step BCT Bayes factors** (`phase_split_bct_te`), **hierarchical Dirichlet–Arimoto posteriors** (`dirichlet_arimoto_posterior`), **unobserved-confounder $\Gamma$-sensitivity bounds** (`confounder_sensitivity_bounds`), and **anytime-valid sequential e-processes** (`sequential_evalue_te`).
+
+```{julia}
+using Random, Statistics, Printf
+using CairoMakie
+using RenyiTransferEntropy
+
+set_theme!(Theme(
+    fontsize = 12,
+    Axis = (topspinevisible = false, rightspinevisible = false,
+            xgridcolor = (:gray, 0.16), ygridcolor = (:gray, 0.16)),
+))
+```
+
+## 1. Exact Non-Negative Hierarchical Layer Peeling
+
+Because Arimoto–Rényi transfer entropy differences Arimoto conditional entropies directly, an ordered predictor hierarchy $(Z_{\text{nation}}, Z_{\text{region}}, X_{\text{neighbor}}) \to Y$ decomposes *identically* into strictly non-negative layers $\Delta_r \ge 0$ summing to the joint flow for every $q > 0$:
+
+```{julia}
+rng = MersenneTwister(2026)
+n = 1500
+z_nat = rand(rng, 1:2, n)
+z_reg = [rand(rng) < 0.72 ? z_nat[t] : 3 - z_nat[t] for t in 1:n]
+x_nbr = rand(rng, 1:2, n)
+y = ones(Int, n)
+for t in 1:(n - 1)
+    p_hi = 0.12 + 0.35 * (z_nat[t] == 2) + 0.20 * (z_reg[t] == 2) + 0.28 * (x_nbr[t] == 2)
+    y[t + 1] = rand(rng) < p_hi ? 2 : 1
+end
+
+qs = [0.5, 1.0, 2.0]
+decomps = [hierarchical_arimoto_decomposition(
+    [z_nat, z_reg, x_nbr], y;
+    labels = ["National wave", "Regional wave", "Local neighbor"],
+    q = q, h = 1, encoder = PreEncoded(),
+) for q in qs]
+
+for d in decomps
+    println(d)
+end
+```
+
+## 2. Blackwell Garbling Contraction & Order-2 Arimoto PID
+
+Passing a source through any coarsening or stochastic Markov garbling channel $K$ contracts Arimoto–Rényi transfer entropy monotonically ($T^A_q(K(X) \to Y \mid C) \le T^A_q(X \to Y \mid C)$ for all $q > 0$). Meanwhile, `arimoto_pid_order2` cleanly separates redundant copies, unique drivers, and synergistic XOR interactions:
+
+```{julia}
+rng2 = MersenneTwister(42)
+n2 = 3000
+x4 = rand(rng2, 1:4, n2)
+y4 = vcat([1], [rand(rng2) < 0.85 ? x4[t] : rand(rng2, 1:4) for t in 1:(n2 - 1)])
+x_coarse = [v <= 2 ? 1 : 2 for v in x4]
+K_noise = [i == j ? 0.70 : 0.10 for i in 1:4, j in 1:4]
+
+println("Deterministic coarsening: ", blackwell_garbling_ratio(x4, y4, x_coarse; q = 2.0, encoder = PreEncoded()))
+println("Markov kernel garbling:   ", blackwell_garbling_ratio(x4, y4, K_noise; q = 2.0, encoder = PreEncoded(), rng = MersenneTwister(7)))
+
+x1 = rand(rng2, 1:2, n2); x2 = rand(rng2, 1:2, n2)
+y_xor  = vcat([1], [((x1[t] - 1) ⊻ (x2[t] - 1)) + 1 for t in 1:(n2 - 1)])
+y_copy = vcat([1], x1[1:(n2 - 1)])
+p_xor  = arimoto_pid_order2(x1, x2, y_xor;  h = 1, encoder = PreEncoded())
+p_copy = arimoto_pid_order2(x1, x1, y_copy; h = 1, encoder = PreEncoded())
+p_uniq = arimoto_pid_order2(x1, x2, y_copy; h = 1, encoder = PreEncoded())
+println("XOR (pure synergy):     ", p_xor)
+println("Copy (pure redundancy): ", p_copy)
+println("Unique + noise:         ", p_uniq)
+```
+
+```{julia}
+fig1 = Figure(size = (880, 320))
+ax1 = Axis(fig1[1, 1]; title = "A. Hierarchical Layer Peeling Across q",
+           xticks = (1:3, ["q = 0.5", "q = 1.0", "q = 2.0"]), ylabel = "Arimoto TE Increment (bits)")
+cols = [:steelblue, :teal, :darkorange]
+bottoms = zeros(3)
+for layer in 1:3
+    vals = [d.increments[layer] for d in decomps]
+    barplot!(ax1, 1:3, vals; offset = bottoms, color = cols[layer], width = 0.55, label = decomps[1].labels[layer])
+    bottoms .+= vals
+end
+axislegend(ax1; position = :lt)
+
+ax2 = Axis(fig1[1, 2]; title = "B. Order-2 Arimoto–Spherical PID",
+           xticks = (1:3, ["Copy\n(Redundant)", "Unique\n(+ Noise)", "XOR\n(Synergy)"]),
+           ylabel = "Information (bits)")
+pids = [p_copy, p_uniq, p_xor]
+for (k, (fld, lbl, col)) in enumerate(((:redundancy, "Redundancy R", :steelblue),
+                                       (:unique1, "Unique U₁", :teal),
+                                       (:synergy, "Synergy S", :crimson)))
+    barplot!(ax2, (1:3) .+ (k - 2) * 0.24, [getfield(p, fld) for p in pids];
+             width = 0.22, color = col, label = lbl)
+end
+axislegend(ax2; position = :lt)
+fig1
+```
+
+## 3. Exact Influence Functions, Generalized Miller–Madow Bias, & Wilks Boundary Nulls
+
+For any $q > 0$, `arimoto_influence_uq` computes the closed-form second-order bias $B_q(n)$, the exact first-order influence function $\psi_q$ with Newey–West HAC standard errors, and the surrogate-free **generalized Wilks weighted-$\chi^2$** boundary null $p$-value at $T^A_q = 0$:
+
+```{julia}
+rng3 = MersenneTwister(101)
+nc = 1500
+sx = rand(rng3, 1:3, nc)
+sy = ones(Int, nc)
+for t in 1:(nc - 1)
+    u = rand(rng3)
+    if sx[t] == 1; sy[t + 1] = u < 0.72 ? 1 : (u < 0.90 ? 2 : 3)
+    elseif sx[t] == 2; sy[t + 1] = u < 0.22 ? 1 : (u < 0.78 ? 2 : 3)
+    else; sy[t + 1] = u < 0.15 ? 1 : (u < 0.38 ? 2 : 3); end
+end
+
+for q in (0.5, 1.0, 2.0)
+    println("Coupled: ", arimoto_influence_uq(sx, sy; q = q, encoder = PreEncoded()))
+end
+x_null = rand(MersenneTwister(7), 1:3, nc)
+y_null = rand(MersenneTwister(8), 1:3, nc)
+println("Null:    ", arimoto_influence_uq(x_null, y_null; q = 2.0, encoder = PreEncoded()))
+```
+
+## 4. Phase-Split Multi-Step BCT, Dirichlet–Arimoto Posteriors, Confounder Sensitivity & Anytime-Valid E-Processes
+
+At multi-step lags ($h > 1$), `phase_split_bct_te` separates the series into $h$ disjoint phase chains $t \equiv r \pmod h$ to eliminate composite-likelihood inflation; `dirichlet_arimoto_posterior` shrinks sparse cells toward conditional independence and propagates exact order-2 spherical Bayes-risk credible intervals; `confounder_sensitivity_bounds` computes the $\Gamma$-breakdown envelope; and `sequential_evalue_te` tracks predictive coupling *online* while flagging mid-series epoch rewiring:
+
+```{julia}
+rng4 = MersenneTwister(202)
+n4 = 600
+x4_rw = rand(rng4, 1:2, n4)
+y4_rw = ones(Int, n4)
+for t in 1:(n4 - 2)
+    y4_rw[t + 2] = t <= 300 ? (rand(rng4) < 0.84 ? x4_rw[t] : 3 - x4_rw[t]) : rand(rng4, 1:2)
+end
+
+ps = phase_split_bct_te(x4_rw[1:300], y4_rw[1:300]; h = 2, max_lag = 1, encoder = PreEncoded(), n_draws = 60, rng = MersenneTwister(1))
+dp = dirichlet_arimoto_posterior(x4_rw[1:300], y4_rw[1:300]; q = 2.0, h = 2, encoder = PreEncoded(), n_draws = 300, rng = MersenneTwister(2))
+cs = confounder_sensitivity_bounds(dp.posterior_mean, range(0.0, 0.35; length = 25))
+ev = sequential_evalue_te(x4_rw, y4_rw; h = 2, encoder = PreEncoded(), window = 52)
+
+println(ps)
+println(dp, @sprintf(" | Spherical gain = %.4f (95%% CrI [%.4f, %.4f])", dp.spherical_gain_mean, dp.spherical_gain_ci[1], dp.spherical_gain_ci[2]))
+println(cs)
+println(ev)
+```
+
+```{julia}
+fig2 = Figure(size = (880, 320))
+ax_s = Axis(fig2[1, 1]; title = "A. Unobserved Confounder Sensitivity (Γ-Breakdown)",
+            xlabel = "Max Hidden Confounder Strength Γ (bits)", ylabel = "Confounder-Adjusted TE Bounds (bits)")
+band!(ax_s, cs.gamma_grid, cs.lower_bounds, cs.upper_bounds; color = (:steelblue, 0.25), label = "Partial-ID envelope")
+lines!(ax_s, cs.gamma_grid, cs.lower_bounds; color = :steelblue, linewidth = 2.3, label = "Worst-case lower bound")
+vlines!(ax_s, [cs.gamma_breakdown]; color = :crimson, linestyle = :dash, linewidth = 1.6, label = @sprintf("Breakdown Γ* = %.3f", cs.gamma_breakdown))
+axislegend(ax_s; position = :lt)
+
+ax_e = Axis(fig2[1, 2]; title = "B. Online E-Process & Mid-Series Rewiring (t = 300)",
+            xlabel = "Week t", ylabel = "52-Week Rolling Mean Log-LR")
+vlines!(ax_e, [300]; color = :crimson, linestyle = :dash, linewidth = 1.6, label = "Network rewires (t = 300)")
+hlines!(ax_e, [0.0]; color = :black, linestyle = :dot)
+lines!(ax_e, 1:length(ev.rolling_log_lr), ev.rolling_log_lr; color = :teal, linewidth = 2.2, label = "Rolling log-LR")
+axislegend(ax_e; position = :rt)
+fig2
+```

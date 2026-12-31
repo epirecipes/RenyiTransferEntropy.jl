@@ -176,6 +176,14 @@ const VIGNETTE_PARTS = [
                 "`arimoto_conditional_entropy`, `arimoto_te_from_pmf`, `raw_arimoto_te`, `weighted_arimoto_te`, `arimoto_te`, `exceedance_te`, `threshold_profile`, `stepdown_maxt`, `SeasonalAnomalyShift`, `mid_pit`, `hac_wald_stat`, `directional_te`, `score_spherical`, `score_brier_pmf`, `arimoto_spherical_bridge`",
                 "1, 2, 8, 9, 13",
             ),
+            VignetteEntry(
+                16,
+                "16_compositional_and_analytical_uq",
+                "Compositional Arimoto–Rényi TE & Analytical Uncertainty Quantification",
+                "Exact non-negative hierarchical telescoping, Blackwell garbling contraction, disjoint coarse-graining spectra, order-q Arimoto PID, exact influence functions & generalized Wilks boundary nulls, phase-split multi-step BCT, Dirichlet–Arimoto posteriors, Γ-confounder bounds, and anytime-valid sequential e-processes.",
+                "`hierarchical_arimoto_decomposition`, `blackwell_garbling_ratio`, `coarse_grain_blocks`, `coarse_grain_spectrum`, `arimoto_pid`, `arimoto_pid_order2`, `arimoto_influence_uq`, `phase_split_bct_te`, `dirichlet_arimoto_posterior`, `confounder_sensitivity_bounds`, `sequential_evalue_te`",
+                "1, 13, 14, 15",
+            ),
         ],
     ),
 ]
@@ -192,6 +200,7 @@ const MATURITY_TABLE = """
 | Nonparametric Uncertainty & Bayesian Edge PIPs (`weighted_renyi_entropy`, `bartlett_ess_ratio`, `BlockBayesianBootstrap`, `SeasonBlockBootstrap`, `te_uncertainty`, `gcopula_te_uncertainty`, `block_bca_interval`, `pairwise_te_uncertainty`, `uncertainty_screen_predictors`) | 13–14 | Pure-stdlib coherent seasonal block bootstrap, auto-pivotal CIs for discrete TE, `Block-BCa` for `GCop`, Ince (2017) digamma bias, Bartlett \$N_{\\text{eff}}\$ Fisher-\$z\$ & BIC edge PIPs; verified to ~1–16 ULP vs. CRAN `RTransferEntropy`/`infotheo`/`boot` |
 | Exact Bayesian Context Trees (`fit_bct`, `bct_log_marginal_likelihood`, `bct_te_uncertainty`, `BCTModel`, `BCTTEResult`) | 14 | Pure-stdlib exact KT/CTW variable-memory context trees matching CRAN `BCT 1.3` to ≤11 ULP, plus Coupled Single-Tree BCT TE with exact surrogate-free `log_bf10`/`pip` and spike-and-slab posterior intervals |
 | Arimoto–Rényi TE, Threshold Profiles, Directional Sign & Spherical Bridge (`arimoto_te`, `weighted_arimoto_te`, `exceedance_te`, `threshold_profile`, `directional_te`, `stepdown_maxt`, `SeasonalAnomalyShift`, `score_spherical`, `score_brier_pmf`, `arimoto_spherical_bridge`) | 7, 15 | Pure-stdlib Arimoto conditional Rényi TE (strictly ≥ 0 and 0 iff conditionally independent ∀ \$q > 0\$), exceedance ladders with family-wise step-down max-T, signed mid-PIT HAC Wald companion, and order-2 spherical Bayes-risk bridge; verified to 0.0–14.0 ULP vs. R `arte` |
+| Compositional Arimoto–Rényi TE & Analytical UQ (`hierarchical_arimoto_decomposition`, `blackwell_garbling_ratio`, `coarse_grain_blocks`, `coarse_grain_spectrum`, `arimoto_pid`, `arimoto_influence_uq`, `phase_split_bct_te`, `dirichlet_arimoto_posterior`, `confounder_sensitivity_bounds`, `sequential_evalue_te`) | 16 | Pure-stdlib exact non-negative telescoping layer peeling, Blackwell garbling contraction, disjoint coarse-graining spectra, order-\$q\$ PID, exact second-order generalized Miller–Madow bias & influence-function HAC SE, surrogate-free generalized Wilks boundary \$p\$-values, phase-split exact multi-step BCT, hierarchical Dirichlet–Arimoto posteriors, \$\\Gamma\$-confounder bounds, and anytime-valid sequential e-processes |
 | Optional `Associations.jl` Extension (`associations_renyi_te`) | 5 | Zero-cost weak-dependency extension (`ext/AssociationsExt.jl`) bridging gap-preserving continuous \$k\$-NN and binning CMI estimators |
 
 ## Which Estimator or Conditioning Strategy Should I Use?
