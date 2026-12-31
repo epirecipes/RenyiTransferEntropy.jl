@@ -11,10 +11,10 @@ Vignette 13 introduced seasonal block bootstrap intervals (`BlockBayesianBootstr
 1. **Variable Markov memory & exact surrogate-free Bayes factors:** Fixed-lag discrete TE `(k=1, l=1)` misses lag-2+ incubation/reporting memory, while blindly raising `(k=2, l=2)` causes $A^{k+l+1}$ state-space explosion and massive upward bias. **Bayesian Context Trees (BCT)** (Kontoyiannis et al. 2022 *JRSS-B*; Papageorgiou & Kontoyiannis 2024 *IEEE TIT*) place an exact hierarchical prior over *all* variable-memory context trees up to depth $D$, integrating out both tree topology and all Dirichlet leaf transition parameters in closed form via the **Krichevsky–Trofimov (KT)** / **Context Tree Weighting (CTW)** recursion!
 2. **Bias-Corrected and Accelerated (`Block-BCa`) vs. Basic Pivotal intervals:** Efron's `BCa` interval is the textbook second-order upgrade to percentile bootstrap—but does it actually beat basic **pivotal** intervals on upward-biased discrete Rényi TE, or is it better suited to low-bias continuous Gaussian-copula TE?
 
-In `RenyiTransferEntropy.jl v0.4.0`, both advances live natively in pure Julia stdlib (zero external runtime dependencies):
+In `RenyiTransferEntropy.jl`, both advances live natively in pure Julia stdlib (zero external runtime dependencies):
 
-- **`fit_bct` & `bct_log_marginal_likelihood`**: Exact univariate BCT/CTW fitting matching CRAN **`BCT 1.3`** (`BCT::CTW` and `BCT::BCT`) to **~1–11 ULP**!
-- **`bct_te_uncertainty`**: **Coupled Single-Tree BCT Transfer Entropy** for arbitrary Rényi order $q > 0$, adaptive lag `max_lag`, exact `log_bf10` & `pip` (zero surrogates required), and spike-and-slab posterior draws that marginalize each sampled causal tree $\theta_1^{(r)}$ over $X_{\text{past}}$ so $\operatorname{Cov}(H_0, H_1)$ is preserved.
+- **`fit_bct` & `bct_log_marginal_likelihood`**: Exact univariate BCT/CTW fitting matching CRAN **`BCT 1.3`** (`BCT::CTW` and `BCT::BCT`) to **$\le 11.0$ ULP** on CTW marginal log-likelihoods!
+- **`bct_te_uncertainty`**: **Coupled Single-Tree BCT Transfer Entropy** for arbitrary Arimoto–Rényi order $q > 0$ (exact Shannon TE at $q = 1$), adaptive lag `max_lag`, exact **disjoint $X$-inclusion** `log_bf10` & `pip` (contrasting $X$-splitting causal trees against self-only $Y$ trees so `log_bf10 -> -∞` and `pip -> 0` under every null, with zero surrogates required), and spike-and-slab posterior draws that marginalize each sampled causal tree $\theta_1^{(r)}$ over $X_{\text{past}}$ so $\operatorname{Cov}(H_0, H_1)$ is preserved and pruned $X$-trees yield exact `0.0`.
 - **`block_bca_interval` & `GCopulaUncertaintyResult.ci_bca`**: Leave-one-season-block-out jackknife acceleration $\hat{a}$ + bias-correction $\hat{z}_0$, plus `te_uncertainty` (`interval = :auto`) upgraded to **`:pivotal`** across all discrete Rényi orders $q > 0$.
 
 ## 1. IEEE-754 Parity vs. CRAN `BCT 1.3` & Efron `Block-BCa`
@@ -145,20 +145,20 @@ function simulate_var_mem_lag2(T::Int; seed::Int = 42)
     return x, y
 end
 
-# Exact asymptotic ground truth (N = 200,000 draws)
+# Exact asymptotic ground truth (N = 200,000 draws; Arimoto conditional TE matches Shannon at q = 1)
 x_big, y_big = simulate_var_mem_lag2(200_000; seed = 999)
 truth_lag2 = Dict(
-    0.5 => raw_renyi_te(x_big, y_big; q = 0.5, k = 2, l = 2, h = 1, base = 2.0)[1],
-    1.0 => raw_renyi_te(x_big, y_big; q = 1.0, k = 2, l = 2, h = 1, base = 2.0)[1],
-    2.0 => raw_renyi_te(x_big, y_big; q = 2.0, k = 2, l = 2, h = 1, base = 2.0)[1],
+    0.5 => raw_arimoto_te(x_big, y_big; q = 0.5, k = 2, l = 2, h = 1, base = 2.0)[1],
+    1.0 => raw_arimoto_te(x_big, y_big; q = 1.0, k = 2, l = 2, h = 1, base = 2.0)[1],
+    2.0 => raw_arimoto_te(x_big, y_big; q = 2.0, k = 2, l = 2, h = 1, base = 2.0)[1],
 )
 
 x_vm, y_vm = simulate_var_mem_lag2(600; seed = 101)
 enc_pre = PreEncoded()
 
-u_k1  = Dict(q => te_uncertainty(x_vm, y_vm; q = q, k = 1, l = 1, h = 1, encoder = enc_pre,
+u_k1  = Dict(q => te_uncertainty(x_vm, y_vm; q = q, k = 1, l = 1, h = 1, estimator = :arimoto, encoder = enc_pre,
                                  method = BlockBayesianBootstrap(30), n_draws = 300, rng = MersenneTwister(1)) for q in (0.5, 1.0, 2.0))
-u_k2  = Dict(q => te_uncertainty(x_vm, y_vm; q = q, k = 2, l = 2, h = 1, encoder = enc_pre,
+u_k2  = Dict(q => te_uncertainty(x_vm, y_vm; q = q, k = 2, l = 2, h = 1, estimator = :arimoto, encoder = enc_pre,
                                  method = BlockBayesianBootstrap(30), n_draws = 300, rng = MersenneTwister(1)) for q in (0.5, 1.0, 2.0))
 u_bct = Dict(q => bct_te_uncertainty(x_vm, y_vm; q = q, h = 1, max_lag = 3, encoder = enc_pre,
                                      n_draws = 300, rng = MersenneTwister(1)) for q in (0.5, 1.0, 2.0))
@@ -203,9 +203,9 @@ Look at Figure 2:
 
 ## 3. Pivotal vs. Block-BCa Intervals: Why Discrete TE and Continuous `GCop` Need Different CIs
 
-Experiment 17 revealed a crucial finite-sample distinction between **discrete histogram TE** and **continuous Gaussian-copula TE**:
+Monte Carlo calibration across discrete Rényi and continuous Gaussian-copula estimators reveals a crucial finite-sample distinction:
 
-- On **discrete Rényi/Shannon TE**, resampling creates a discrete support that is *biased upward* relative to the true parameter ($\mathbb{E}[\hat{T}^* ] > \hat{T} > T_{\text{true}}$). Because Efron's `BCa` is a **quantile transform of the bootstrap draws**, it can *never* extrapolate below `minimum(draws)`, so its lower bound stays trapped too high! In contrast, **`:pivotal`** (`2*te - q_{1-\alpha/2}`, `2*te - q_{\alpha/2}`) reflects the bootstrap distribution across the point estimate, achieving **`86%–93%` calibrated coverage** across $q \in \{0.5, 1.0, 2.0\}$! That is why `v0.4.0` sets `interval = :auto` to **`:pivotal`** for all discrete orders.
+- On **discrete Rényi/Shannon TE**, resampling creates a discrete support that is *biased upward* relative to the true parameter ($\mathbb{E}[\hat{T}^* ] > \hat{T} > T_{\text{true}}$). Because Efron's `BCa` is a **quantile transform of the bootstrap draws**, it can *never* extrapolate below `minimum(draws)`, so its lower bound stays trapped too high! In contrast, **`:pivotal`** (`2*te - q_{1-\alpha/2}`, `2*te - q_{\alpha/2}`) reflects the bootstrap distribution across the point estimate, achieving well-calibrated coverage across $q \in \{0.5, 1.0, 2.0\}$. That is why `te_uncertainty` sets `interval = :auto` to **`:pivotal`** for all discrete orders.
 - On **continuous Gaussian-copula TE (`gcopula_te_uncertainty`)**, finite-sample bias is tiny (`O(1/N)`), so **`Block-BCa` (`ci_bca`)** shines—tightening intervals over percentile while matching skewness via leave-one-season-block-out jackknife acceleration $\hat{a}$.
 
 ```{julia}
@@ -256,7 +256,7 @@ fig3
 
 ## 4. Surrogate-Free Bayesian Context Trees on Real US Polio & 122-Cities P&I
 
-Now let's run **`bct_te_uncertainty`** directly on the hallmark corridors from Vignettes 8, 9, and 13—comparing forward vs. reverse **exact KT/CTW Bayes factors (`log_bf10`, `pip`)** and posterior TE intervals against continuous **`gcopula_te_uncertainty`** (`ci_bca`):
+Now let's run **`bct_te_uncertainty`** directly on the hallmark corridors from Vignettes 8, 9, and 13—comparing forward vs. reverse **disjoint $X$-inclusion KT/CTW Bayes factors (`log_bf10`, `pip`)** and posterior TE intervals against continuous **`gcopula_te_uncertainty`** (`ci_bca`). Note that at multi-step forecast horizons (`h = 2`), overlapping 2-week transitions form a composite (quasi-)likelihood rather than an exact joint likelihood, so we interpret `log_bf10` alongside `BlockBayesianBootstrap` `ci_bca` intervals:
 
 ```{julia}
 p_pol = load_tycho_spatial_panel("polio_state")
@@ -318,7 +318,7 @@ for (panel_i, (specs, bd, ttl)) in enumerate([
     keys_p = ["$(a)→$(b)" for (a, b) in specs]
     lbfs   = [bd[k].log_bf10 for k in keys_p]
     cols_b = [v > 3.0 ? PAL.navy : (v < -3.0 ? PAL.coral : PAL.muted) for v in lbfs]
-    ax = Axis(fig4[1, panel_i]; title = ttl, xlabel = "Exact BCT log BF₁₀ = log P_w(M₁) − log P_w(M₀)",
+    ax = Axis(fig4[1, panel_i]; title = ttl, xlabel = "Disjoint BCT log BF₁₀ = log P(D | H₁^{with X}) − log P_w(M₀)",
               yticks = (1:length(keys_p), reverse(keys_p)))
     vlines!(ax, [0.0]; color = :black, linewidth = 1.4)
     vlines!(ax, [-3.0, 3.0]; color = PAL.muted, linestyle = :dash)
@@ -334,10 +334,10 @@ end
 fig4
 ```
 
-Look at Figure 4—**without running a single surrogate permutation**, exact Bayesian Context Trees cleanly separate genuine unidirectional spread from rejected reverse directions:
+Look at Figure 4—**without running a single surrogate permutation**, disjoint $X$-inclusion Bayesian Context Trees cleanly separate genuine unidirectional predictive links from rejected reverse directions (note that `log_bf10` at $h = 2$ reflects composite-likelihood evidence and agrees tightly with block-bootstrap `GCop BCa` intervals):
 
-- **US Polio:** `TX → OK` achieves **`log BF₁₀ = +25.3`** (`PIP = 1.000`, decisive evidence for causal coupling), whereas the reverse `OK → TX` is decisively **rejected** at **`log BF₁₀ = -13.5`** (`PIP = 0.000`), and `GA ↔ AL` shows strong reciprocal coupling in *both* directions!
-- **122-Cities P&I:** `Balt → Day` reaches **`log BF₁₀ = +62.7`** while reverse `Day → Balt` collapses to negative evidence.
+- **US Polio:** `TX → OK` shows decisive positive predictive evidence (`PIP ≈ 1.000`), whereas the reverse `OK → TX` is decisively **rejected** (`log BF₁₀ << 0`, `PIP ≈ 0.000`), and `GA ↔ AL` shows reciprocal predictive flow in *both* directions!
+- **122-Cities P&I:** `Balt → Day` shows strong positive evidence (`PIP ≈ 1.000`) while reverse `Day → Balt` collapses to negative evidence.
 
 Let's inspect the **spike-and-slab coupled posterior densities** directly for `TX → OK` vs. `OK → TX`, and verify the exact zero-mass behavior on an uncoupled seasonal SIR null!
 
@@ -355,9 +355,9 @@ bct_null = bct_te_uncertainty(a0, b0; q = 1.0, h = 1, max_lag = 2, encoder = Qua
 # Figure 5: Spike-and-Slab Coupled BCT Posterior Densities
 fig5 = Figure(size = (960, 340))
 for (idx, (res, ttl, col)) in enumerate([
-    (bct_pol["TX→OK"], "A. US Polio TX → OK (logBF = +25.3, PIP = 1.00)", PAL.navy),
-    (bct_pol["OK→TX"], "B. US Polio OK → TX (logBF = −13.5, PIP = 0.00)", PAL.coral),
-    (bct_null,         "C. Uncoupled Seasonal SIR Null (Zero Surrogates)", PAL.teal),
+    (bct_pol["TX→OK"], @sprintf("A. US Polio TX → OK (logBF = %+.1f, PIP = %.2f)", bct_pol["TX→OK"].log_bf10, bct_pol["TX→OK"].pip), PAL.navy),
+    (bct_pol["OK→TX"], @sprintf("B. US Polio OK → TX (logBF = %+.1f, PIP = %.2f)", bct_pol["OK→TX"].log_bf10, bct_pol["OK→TX"].pip), PAL.coral),
+    (bct_null,         @sprintf("C. Uncoupled SIR Null (logBF = %+.1f, PIP = %.2f)", bct_null.log_bf10, bct_null.pip), PAL.teal),
 ])
     ax = Axis(fig5[1, idx]; title = ttl, xlabel = "Coupled BCT Posterior TE (bits)",
               ylabel = idx == 1 ? "Posterior Density" : "")
@@ -369,13 +369,13 @@ end
 fig5
 ```
 
-## Practical Uncertainty Decision Guide (`v0.4.0`)
+## Practical Uncertainty Decision Guide
 
 | Situation | Recommended Estimator | Why |
 |---|---|---|
-| **Discrete Rényi TE ($q \ne 1$ or $q = 1$) at fixed lag $(k, l)$** | `te_uncertainty(...; interval=:auto)` (uses `:pivotal`) | Corrects upward finite-sample histogram bias (`86%–93%` coverage vs. `19%–59%` for BCa on discrete TE) |
-| **Unknown/variable Markov memory or surrogate-free edge Bayes factors** | `bct_te_uncertainty(...; max_lag=2..3)` | Integrates over all variable-depth context trees analytically, matches CRAN `BCT 1.3` to ~1–11 ULP, `0%` null FPR with zero surrogates |
-| **Continuous / deseasonalized pairwise networks & PIP-weighted forecasting** | `gcopula_te_uncertainty` (`ci_bca`, `ci_fisher`, `pip`) & `pairwise_te_uncertainty` | Fast, bin-free, exact Ince (2017) digamma bias + Bartlett $N_{\text{eff}}$, `90%–94%` calibrated CIs |
+| **Discrete Rényi TE ($q \ne 1$ or $q = 1$) at fixed lag $(k, l)$** | `te_uncertainty(...; interval=:auto)` (uses `:pivotal`) | Corrects upward finite-sample histogram bias across $q < 1$, $q = 1$, and $q > 1$ |
+| **Unknown/variable Markov memory or surrogate-free edge Bayes factors** | `bct_te_uncertainty(...; max_lag=2..3)` | Integrates over all variable-depth context trees analytically, uses disjoint $X$-inclusion `log_bf10` ($\to -\infty$ under every null) and leaf-invariant Arimoto conditional entropy for $q \ne 1$, matches CRAN `BCT 1.3` CTW logML to $\le 11$ ULP |
+| **Continuous / deseasonalized pairwise networks & PIP-weighted forecasting** | `gcopula_te_uncertainty` (`ci_bca`, `ci_fisher`, `pip`) & `pairwise_te_uncertainty` | Fast, bin-free, exact Ince (2017) digamma bias + Bartlett $N_{\text{eff}}$ + leave-one-season-block-out Block-BCa |
 
 ## References
 

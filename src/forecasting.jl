@@ -41,12 +41,16 @@ function tail_mse(y::AbstractVector{<:Real}, yhat::AbstractVector{<:Real}; quant
 end
 
 """
-    fit_ridge(X::AbstractMatrix{<:Real}, y::AbstractVector{<:Real}; λ::Real=1.0) -> (intercept, coef, μ, σ)
+    fit_ridge(X::AbstractMatrix{<:Real}, y::AbstractVector{<:Real};
+              λ::Real=1.0, standardize::Bool=true) -> (intercept, coef, μ, σ)
 
-Fit standardized L2-regularized linear regression (unpenalized intercept).
+Fit L2-regularized linear regression (unpenalized intercept).
 Requires finite inputs and `λ >= 0` (uses SVD/QR least squares when `λ == 0`).
+When `standardize = true` (default), each predictor column is centered and scaled to unit SD
+prior to ridge penalization; set `standardize = false` when passing pre-standardized or
+explicitly weighted predictors (e.g., `sqrt.(pip_weights)` differential ridge shrinkage).
 """
-function fit_ridge(X::AbstractMatrix{<:Real}, y::AbstractVector{<:Real}; λ::Real=1.0)
+function fit_ridge(X::AbstractMatrix{<:Real}, y::AbstractVector{<:Real}; λ::Real=1.0, standardize::Bool=true)
     Base.require_one_based_indexing(X, y)
     n, p = size(X)
     length(y) == n || throw(DimensionMismatch("Rows of X ($n) must match length(y) ($(length(y)))."))
@@ -71,9 +75,9 @@ function fit_ridge(X::AbstractMatrix{<:Real}, y::AbstractVector{<:Real}; λ::Rea
         col = Float64.(view(X, :, j))
         all(isfinite, col) || throw(ArgumentError("Feature matrix X contains non-finite values in column $j."))
         m = mean(col)
-        s = n > 1 ? std(col) : 0.0
+        s = (standardize && n > 1) ? std(col) : 1.0
         μ[j] = m
-        σ[j] = s > 1e-12 ? s : 1.0
+        σ[j] = (standardize && s > 1e-12) ? s : 1.0
         Z[:, j] .= (col .- m) ./ σ[j]
     end
 

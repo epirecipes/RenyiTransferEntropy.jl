@@ -53,23 +53,35 @@ function renyi_entropy(counts, n::Int, q::Real; base::Real=2.0)
         end
         return (-log1p(delta) / ϵ) * inv_logb
     else
-        # Log-sum-exp stabilized evaluation of log(sum(p_i^q)) for arbitrary q > 0
-        amax = -Inf
+        # Log-sum-exp stabilized evaluation of log(sum(p_i^q)) for arbitrary q > 0,
+        # including extreme q (e.g. q = 1e308) where q * log(p) would otherwise overflow to -Inf.
+        max_lp = -Inf
         for c in values(counts)
             if c > 0
-                a = qf * log(c * inv_n)
-                if a > amax
-                    amax = a
+                lp = log(c * inv_n)
+                if lp > max_lp
+                    max_lp = lp
                 end
             end
         end
-        s = 0.0
-        for c in values(counts)
-            if c > 0
-                s += exp(qf * log(c * inv_n) - amax)
+        amax = qf * max_lp
+        if isfinite(amax)
+            s = 0.0
+            for c in values(counts)
+                if c > 0
+                    s += exp(qf * log(c * inv_n) - amax)
+                end
             end
+            return ((amax + log(s)) / (1.0 - qf)) * inv_logb
+        else
+            s = 0.0
+            for c in values(counts)
+                if c > 0
+                    s += exp(qf * (log(c * inv_n) - max_lp))
+                end
+            end
+            return ((-max_lp / (1.0 - 1.0 / qf)) + log(s) / (1.0 - qf)) * inv_logb
         end
-        return ((amax + log(s)) / (1.0 - qf)) * inv_logb
     end
 end
 

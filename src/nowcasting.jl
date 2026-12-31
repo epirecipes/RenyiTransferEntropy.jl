@@ -60,7 +60,7 @@ function mack_chain_ladder(C::AbstractMatrix{<:Union{Missing, Real}})
     f_hat = ones(Float64, J - 1)
     S_k = zeros(Float64, J - 1)
     n_k = zeros(Int, J - 1)
-    sigma2 = zeros(Float64, J - 1)
+    sigma2 = fill(NaN, J - 1)
 
     for k in 1:(J - 1)
         num = 0.0
@@ -89,15 +89,14 @@ function mack_chain_ladder(C::AbstractMatrix{<:Union{Missing, Real}})
         end
     end
 
-    # Mack (1993) Eq. 5 extrapolation when final development step has only 1 observed pair
+    # Mack (1993) Eq. 5 extrapolation when final development step has only 1 observed pair;
+    # otherwise sigma2[k] stays NaN when unidentified (fewer than 2 observed development pairs).
     if n_k[J - 1] < 2
-        if J >= 4 && sigma2[J - 3] > 0.0
+        if J >= 4 && isfinite(sigma2[J - 2]) && isfinite(sigma2[J - 3]) && sigma2[J - 3] > 0.0
             sigma2[J - 1] = min(
                 (sigma2[J - 2]^2) / sigma2[J - 3],
                 min(sigma2[J - 3], sigma2[J - 2]),
             )
-        else
-            sigma2[J - 1] = 0.0
         end
     end
 

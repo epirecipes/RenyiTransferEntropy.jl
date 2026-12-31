@@ -19,6 +19,10 @@ const _BCT_LANCZOS_P = (
 )
 
 function _loggamma(z::Float64)
+    # Recurrence log Γ(z) = log Γ(z + 1) - log(z) preserves ~1 ULP accuracy for tiny z > 0
+    if z < 0.5
+        return _loggamma(z + 1.0) - log(z)
+    end
     z = z - 1.0
     x = _BCT_LANCZOS_P[1]
     @inbounds for i in 2:9
@@ -33,6 +37,31 @@ end
     b == -Inf && return a
     m = max(a, b)
     return m + log(exp(a - m) + exp(b - m))
+end
+
+@inline function _bct_log1pexp(x::Float64)
+    x > 37.0 && return x
+    x < -37.0 && return exp(x)
+    return log1p(exp(x))
+end
+
+# Cancellation-free computation of log(prod_i (1 + exp(d_i)) - 1) for arbitrary d_i ∈ (-∞, +∞)
+function _bct_log_prod1p_minus1(ds::Vector{Float64})
+    isempty(ds) && return -Inf
+    md = maximum(ds)
+    if md < -30.0
+        # prod(1 + exp(d_i)) - 1 == sum(exp(d_i)) to < 1e-13 relative error; safe down to d = -1e6
+        s = 0.0
+        for d in ds
+            s += exp(d - md)
+        end
+        return md + log(s)
+    end
+    S = 0.0
+    for d in ds
+        S += _bct_log1pexp(d)
+    end
+    return S > 37.0 ? S : log(expm1(S))
 end
 
 """
@@ -89,11 +118,16 @@ end
 
 Full Bayesian posterior result for Coupled Single-Tree Bayesian Context Tree Transfer Entropy:
 - `log_ml_self`, `log_ml_causal`, `log_bf10`, `pip`: exact KT/BCT marginal log-likelihoods
-  and Bayes-factor Posterior Inclusion Probability integrating out variable Markov depth `0..max_lag`
-  and all Dirichlet leaf transition parameters (zero surrogates required).
+  for the disjoint hypotheses `H_0` (self-only `Y` context tree) vs `H_1` (interleaved
+  causal trees that strictly include at least one `X`-split on observed `Y`-contexts),
+  integrating out variable Markov depth `0..max_lag` and all Dirichlet leaf transition
+  parameters (zero surrogates required). `log_bf10 = log_ml_causal - log_ml_self -> -∞`
+  (`pip -> 0`) under any null (including i.i.d. and Markov-1 `Y`), and `-> +∞` (`pip -> 1`)
+  under causal alternatives.
 - `te_mean`, `te_median`, `ci_low`, `ci_high`, `se`, `draws`: coupled single-tree posterior
-  distribution of order-`q` Rényi (or Shannon) Transfer Entropy, marginalizing each sampled causal
-  tree `θ_1^(r)` over `X_past` so `Cov(H_0, H_1)` is preserved and pruned `X`-trees yield exact `0.0`.
+  distribution of order-`q` Arimoto–Rényi (exact Shannon at `q = 1`) Transfer Entropy,
+  marginalizing each sampled causal tree `θ_1^(r)` over `X_past` so `Cov(H_0, H_1)` is
+  preserved, leaf coarsening is invariant for all `q > 0`, and pruned `X`-trees yield exact `0.0`.
 """
 struct BCTTEResult
     te_mean::Float64
@@ -154,8 +188,12 @@ function _fit_bct_trie(
     D_max::Int;
     beta::Float64=0.5,
     alpha::Float64=0.5,
-    branch_arity::Int=A,
+    branch_arity::Union{Int, Vector{Int}}=A,
 )
+    arity_at_depth = branch_arity isa Int ? fill(branch_arity, D_max) : branch_arity
+    length(arity_at_depth) == D_max ||
+        throw(DimensionMismatch("branch_arity vector length must equal D_max ($D_max)."))
+
     root = BCTNode(A, 0)
     @inbounds for (i, yval) in enumerate(targets)
         ctx = contexts[i]
@@ -173,13 +211,26 @@ function _fit_bct_trie(
 
     log_β = log(beta)
     log_1mβ = log(1.0 - beta)
-    # Note: an unvisited child s' at depth < D_max has counts = 0 => log_pe = 0, log_pw = 0,
-    # and for MAP: stopping gives log_β, branching gives log_1mβ + m * log_pm(empty) <= log_β
-    # whenever β >= 0.5 (or in general recursive empty-node MAP value).
+    # Exact MAP value, depth, and leaf count of an unvisited (zero-count) subtree at each depth d.
+    # For β < 0.5, an empty internal node prefers branching (e.g., 4 leaves at D=2, A=2, β=0.1).
     empty_pm = zeros(Float64, D_max + 1)
-    # At depth D_max, empty leaf has log_pm = 0 (leaf at max depth has prior factor 1)
+    empty_depth = Vector{Int}(undef, D_max + 1)
+    empty_leaves = Vector{Int}(undef, D_max + 1)
+    empty_depth[D_max + 1] = D_max
+    empty_leaves[D_max + 1] = 1
     for d in (D_max - 1):-1:0
-        empty_pm[d + 1] = max(log_β, log_1mβ + branch_arity * empty_pm[d + 2])
+        ar = arity_at_depth[d + 1]
+        lp_stop_e = log_β
+        lp_branch_e = log_1mβ + ar * empty_pm[d + 2]
+        if lp_stop_e >= lp_branch_e
+            empty_pm[d + 1] = lp_stop_e
+            empty_depth[d + 1] = d
+            empty_leaves[d + 1] = 1
+        else
+            empty_pm[d + 1] = lp_branch_e
+            empty_depth[d + 1] = empty_depth[d + 2]
+            empty_leaves[d + 1] = ar * empty_leaves[d + 2]
+        end
     end
 
     function recurse!(nd::BCTNode)
@@ -189,10 +240,14 @@ function _fit_bct_trie(
             nd.log_pm = nd.log_pe
             nd.map_stop = true
         elseif isempty(nd.children)
+            ar = arity_at_depth[nd.depth + 1]
             nd.log_pw = nd.log_pe
-            nd.log_pm = max(log_β + nd.log_pe, log_1mβ + branch_arity * empty_pm[nd.depth + 2])
-            nd.map_stop = (log_β + nd.log_pe) >= (log_1mβ + branch_arity * empty_pm[nd.depth + 2])
+            lp_stop = log_β + nd.log_pe
+            lp_branch = log_1mβ + ar * empty_pm[nd.depth + 2]
+            nd.log_pm = max(lp_stop, lp_branch)
+            nd.map_stop = lp_stop >= lp_branch
         else
+            ar = arity_at_depth[nd.depth + 1]
             sum_pw = 0.0
             sum_pm = 0.0
             for ch in values(nd.children)
@@ -200,7 +255,7 @@ function _fit_bct_trie(
                 sum_pw += ch.log_pw
                 sum_pm += ch.log_pm
             end
-            n_missing = max(0, branch_arity - length(nd.children))
+            n_missing = max(0, ar - length(nd.children))
             sum_pm += n_missing * empty_pm[nd.depth + 2]
             nd.log_pw = _bct_logaddexp(log_β + nd.log_pe, log_1mβ + sum_pw)
             lp_stop = log_β + nd.log_pe
@@ -218,11 +273,13 @@ function _fit_bct_trie(
     recurse!(root)
 
     function map_stats(nd::BCTNode)
-        if nd.map_stop || nd.depth >= D_max || isempty(nd.children)
+        if nd.map_stop || nd.depth >= D_max
             return (nd.depth, 1)
         end
-        md = nd.depth
-        nl = max(0, branch_arity - length(nd.children))
+        ar = arity_at_depth[nd.depth + 1]
+        n_missing = max(0, ar - length(nd.children))
+        md = n_missing > 0 ? max(nd.depth, empty_depth[nd.depth + 2]) : nd.depth
+        nl = n_missing * empty_leaves[nd.depth + 2]
         for ch in values(nd.children)
             cd, cl = map_stats(ch)
             md = max(md, cd)
@@ -232,6 +289,33 @@ function _fit_bct_trie(
     end
     map_d, map_leaves = map_stats(root)
     return root, map_d, map_leaves
+end
+
+# Exact normalized marginal log-likelihood of the disjoint X-including model class
+# H_1^{with X} = {T ∈ T_1 : at least one visited depth-1 Y-context branches on X_t}.
+function _bct_log_ml_with_x(root1::BCTNode, beta::Float64)
+    isempty(root1.children) && return -Inf
+    log_β = log(beta)
+    log_1mβ = log(1.0 - beta)
+    n_vis = length(root1.children)
+    La = 0.0
+    ds = Vector{Float64}(undef, n_vis)
+    idx = 0
+    for ch in values(root1.children)
+        idx += 1
+        sum_pw = 0.0
+        for gch in values(ch.children)
+            sum_pw += gch.log_pw
+        end
+        a_v = log_β + ch.log_pe
+        b_v = log_1mβ + sum_pw
+        La += a_v
+        ds[idx] = b_v - a_v
+    end
+    log_num = La + _bct_log_prod1p_minus1(ds)
+    # Prior normalizing mass for "at least one visited depth-1 node branches": 1 - β^n_vis
+    log_norm = log(-expm1(n_vis * log_β))
+    return log_num - log_norm
 end
 
 """
@@ -263,7 +347,7 @@ function fit_bct(
     A >= 2 || throw(ArgumentError("alphabet_size must be >= 2 (got $A)."))
     maximum(s) <= A || throw(ArgumentError("Symbol values exceed alphabet_size ($A)."))
 
-    β = beta === nothing ? (1.0 - 2.0^(-(A - 1))) : Float64(beta)
+    β = beta === nothing ? min(1.0 - 2.0^(-(A - 1)), 1.0 - 1e-12) : Float64(beta)
     (0.0 < β < 1.0) || throw(ArgumentError("beta must lie strictly in (0, 1) (got $β)."))
 
     n_obs = T - depth
@@ -350,7 +434,27 @@ end
     return cur.theta
 end
 
-# Exact coupled single-tree marginalized conditional Rényi / Shannon TE from one causal draw `st1`
+# Sample only the posterior depth of a tree (avoids unused Dirichlet leaf draws for root0)
+function _sample_bct_depth(nd::BCTNode, D_max::Int, beta::Float64, rng::AbstractRNG)
+    if nd.depth >= D_max || isempty(nd.children)
+        return nd.depth
+    end
+    p_stop = clamp(exp(log(beta) + nd.log_pe - nd.log_pw), 0.0, 1.0)
+    if rand(rng) < p_stop
+        return nd.depth
+    end
+    max_d = nd.depth
+    for ch in values(nd.children)
+        max_d = max(max_d, _sample_bct_depth(ch, D_max, beta, rng))
+    end
+    return max_d
+end
+
+# Exact coupled single-tree marginalized conditional Arimoto-Rényi (exact Shannon at q=1) TE
+# from one causal draw `st1`. Using Arimoto conditional entropy guarantees:
+#   1. Exact equality with Shannon TE at q = 1.
+#   2. Strict invariance to leaf-merging / coarsening for ALL q > 0.
+#   3. Non-negativity and exact 0.0 spike whenever X-splits are pruned (including near q = 1).
 function _bct_coupled_te(
     st1::_SampledBCT,
     ctx_self::Vector{Vector{Int}},
@@ -362,11 +466,13 @@ function _bct_coupled_te(
     joint_map = Dict{Tuple{Vector{Int}, UInt}, Tuple{Int, Vector{Float64}}}()
     self_cnt  = Dict{Vector{Int}, Int}()
     self_sum  = Dict{Vector{Int}, Vector{Float64}}()
+    A = 0
 
     for i in 1:N
         cs = ctx_self[i]
         cb = ctx_both[i]
         th = _lookup_bct_theta(st1, cb)
+        A == 0 && (A = length(th))
         jk = (cs, objectid(th))
         if haskey(joint_map, jk)
             c, t = joint_map[jk]
@@ -382,50 +488,38 @@ function _bct_coupled_te(
         end
     end
 
-    inv_logb = 1.0 / log(base)
-    if abs(q - 1.0) < SHANNON_TOL
-        h0 = 0.0
-        for (cs, cnt) in self_cnt
-            ps = cnt / N
-            th0 = self_sum[cs] ./ cnt
-            hs = 0.0
-            for p in th0
-                p > 0.0 && (hs -= p * log(p))
-            end
-            h0 += ps * hs
+    # Exact 0.0 spike whenever st1 uses zero X-splits on the observed Y-contexts
+    length(joint_map) == length(self_cnt) && return 0.0
+
+    n0 = length(self_cnt)
+    pmf0 = Matrix{Float64}(undef, n0, A)
+    w0 = Vector{Float64}(undef, n0)
+    r = 0
+    for (cs, cnt) in self_cnt
+        r += 1
+        w0[r] = Float64(cnt)
+        th0 = self_sum[cs]
+        inv_c = 1.0 / cnt
+        @inbounds for j in 1:A
+            pmf0[r, j] = th0[j] * inv_c
         end
-        h1 = 0.0
-        for (cnt, th) in values(joint_map)
-            ps = cnt / N
-            hs = 0.0
-            for p in th
-                p > 0.0 && (hs -= p * log(p))
-            end
-            h1 += ps * hs
-        end
-        return (h0 - h1) * inv_logb
-    else
-        ln0 = -Inf; ld0 = -Inf
-        for (cs, cnt) in self_cnt
-            lps = log(cnt / N)
-            ld0 = _bct_logaddexp(ld0, q * lps)
-            th0 = self_sum[cs] ./ cnt
-            for p in th0
-                p > 0.0 && (ln0 = _bct_logaddexp(ln0, q * (lps + log(p))))
-            end
-        end
-        ln1 = -Inf; ld1 = -Inf
-        for (cnt, th) in values(joint_map)
-            lps = log(cnt / N)
-            ld1 = _bct_logaddexp(ld1, q * lps)
-            for p in th
-                p > 0.0 && (ln1 = _bct_logaddexp(ln1, q * (lps + log(p))))
-            end
-        end
-        h0 = ((ln0 - ld0) / (1.0 - q)) * inv_logb
-        h1 = ((ln1 - ld1) / (1.0 - q)) * inv_logb
-        return h0 - h1
     end
+
+    n1 = length(joint_map)
+    pmf1 = Matrix{Float64}(undef, n1, A)
+    w1 = Vector{Float64}(undef, n1)
+    r = 0
+    for (cnt, th) in values(joint_map)
+        r += 1
+        w1[r] = Float64(cnt)
+        @inbounds for j in 1:A
+            pmf1[r, j] = th[j]
+        end
+    end
+
+    h0 = arimoto_conditional_entropy(pmf0, q; weights=w0, base=base)
+    h1 = arimoto_conditional_entropy(pmf1, q; weights=w1, base=base)
+    return max(0.0, h0 - h1)
 end
 
 function _build_bct_te_data(sx::Vector{Int}, sy::Vector{Int}; h::Int=1, max_lag::Int=2, target_lag::Int=0)
@@ -470,16 +564,24 @@ end
                        rng=Random.default_rng()) -> BCTTEResult
 
 Compute a fully Bayesian, variable-memory posterior distribution and exact surrogate-free
-Bayes Factor for discrete Transfer Entropy (and order-`q` Rényi TE) using Coupled Single-Tree
-Bayesian Context Trees (Papageorgiou & Kontoyiannis 2024):
+Bayes Factor for discrete Transfer Entropy (and order-`q` Arimoto–Rényi TE) using Coupled
+Single-Tree Bayesian Context Trees (Papageorgiou & Kontoyiannis 2024):
 
-1. Fits exact self-only context tree `M_0` (`Y_past` up to depth `max_lag`) and interleaved
-   causal context tree `M_1` (`Y_t, X_t, Y_{t-1}, X_{t-1}, ...` up to depth `2 * max_lag`).
-2. Computes exact `log_bf10 = log P_w(M_1) - log P_w(M_0)` and Posterior Inclusion Probability `pip`,
-   integrating over all variable context depths `0..max_lag` and leaf transition parameters.
-3. Samples exact posterior causal trees `(T_1^(r), θ_1^(r))` and evaluates `H_q(Y_fut | Y_past)`
-   by marginalizing the **same** sampled `θ_1^(r)` over `X_past`, preserving `Cov(H_0, H_1)` and
-   yielding an exact spike-and-slab posterior mass at `0.0` whenever `X`-splits are pruned.
+1. Fits exact self-only context tree `M_0` (`Y_past` up to depth `max_lag`, arity `A_y`) and
+   interleaved causal context tree `M_1` (`Y_t, X_t, Y_{t-1}, X_{t-1}, ...` up to depth
+   `2 * max_lag`, alternating arities `A_y, A_x`).
+2. Computes exact disjoint `log_bf10 = log P(D | H_1^{with X}) - log P_w(M_0)` and Posterior
+   Inclusion Probability `pip`, where `H_1^{with X}` restricts `M_1` to trees that strictly
+   include at least one `X`-split on observed `Y`-contexts (so `log_bf10 -> -∞`, `pip -> 0`
+   under any null including i.i.d. and Markov-1 `Y`).
+3. Samples exact posterior causal trees `(T_1^(r), θ_1^(r))` and evaluates conditional
+   Arimoto–Rényi entropy (exact Shannon at `q = 1`) by marginalizing the **same** sampled
+   `θ_1^(r)` over `X_past`, preserving `Cov(H_0, H_1)` and yielding an exact spike-and-slab
+   posterior mass at `0.0` whenever `X`-splits are pruned.
+
+Note: For multi-step horizons `h > 1`, overlapping `h`-step transitions are treated via a
+composite (quasi-)likelihood rather than an exact joint likelihood; interpret `log_bf10`
+and credible intervals at `h > 1` accordingly.
 """
 function bct_te_uncertainty(
     x::AbstractVector,
@@ -526,11 +628,12 @@ function bct_te_uncertainty(
         )
     end
 
+    arity1 = [isodd(d) ? Ay : Ax for d in 1:(2 * max_lag)]
     root0, map_d0, _ = _fit_bct_trie(targs, ctx_self, Ay, max_lag;     beta=β, alpha=af, branch_arity=Ay)
-    root1, map_d1, _ = _fit_bct_trie(targs, ctx_both, Ay, 2 * max_lag; beta=β, alpha=af, branch_arity=max(Ay, Ax))
+    root1, map_d1, _ = _fit_bct_trie(targs, ctx_both, Ay, 2 * max_lag; beta=β, alpha=af, branch_arity=arity1)
 
     log_ml0 = root0.log_pw
-    log_ml1 = root1.log_pw
+    log_ml1 = _bct_log_ml_with_x(root1, β)
     log_bf10 = log_ml1 - log_ml0
     log_prior_odds = log(pe / (1.0 - pe))
     pip = 1.0 / (1.0 + exp(-clamp(log_bf10 + log_prior_odds, -40.0, 40.0)))
@@ -539,9 +642,9 @@ function bct_te_uncertainty(
     d0s = Vector{Int}(undef, n_draws)
     d1s = Vector{Int}(undef, n_draws)
     for r in 1:n_draws
-        _, d0 = _sample_bct_tree(root0, Ay, max_lag, β, af, rng)
+        d0s[r] = _sample_bct_depth(root0, max_lag, β, rng)
         st1, d1 = _sample_bct_tree(root1, Ay, 2 * max_lag, β, af, rng)
-        d0s[r] = d0; d1s[r] = d1
+        d1s[r] = d1
         draws[r] = _bct_coupled_te(st1, ctx_self, ctx_both, qf, bf)
     end
 

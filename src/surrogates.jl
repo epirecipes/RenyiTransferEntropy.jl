@@ -21,9 +21,12 @@ end
 function generate_surrogate(surr::CircularShift, x::AbstractVector{T}, rng::AbstractRNG) where {T}
     Base.require_one_based_indexing(x)
     n = length(x)
-    n <= 2 && return collect(x)
-    lo = min(surr.min_shift, max(1, n ÷ 2))
-    hi = max(lo, n - lo)
+    lo = surr.min_shift
+    hi = n - surr.min_shift
+    hi > lo || throw(ArgumentError(
+        "CircularShift(min_shift=$lo) has fewer than 2 distinct shifts for series length n=$n " *
+        "(requires n >= $(2 * lo + 2)); reduce min_shift or supply a longer series."
+    ))
     shift = rand(rng, lo:hi)
     return circshift(x, shift)
 end
@@ -53,25 +56,39 @@ struct _SeasonalAnomalyModel
     min_shift::Int
 end
 
-function _fit_seasonal_anomaly(x::AbstractVector{<:Real}, period::Int, min_shift::Int)
+function _fit_seasonal_anomaly(x::AbstractVector, period::Int, min_shift::Int)
     Base.require_one_based_indexing(x)
     n = length(x)
-    xf = Float64.(x)
-    seasons = [mod1(t, period) for t in 1:n]
+    n >= 2 * period || throw(ArgumentError(
+        "SeasonalAnomalyShift(period=$period) requires at least 2 complete periods (got length $n)."
+    ))
+    n - min_shift > min_shift || throw(ArgumentError(
+        "SeasonalAnomalyShift(min_shift=$min_shift) has fewer than 2 distinct shifts for length n=$n " *
+        "(requires n >= $(2 * min_shift + 2))."
+    ))
+    xf = Float64[(ismissing(v) || !isfinite(Float64(v))) ? NaN : Float64(v) for v in x]
     mu = Vector{Float64}(undef, n)
     sd = Vector{Float64}(undef, n)
+    # O(n) single-pass seasonal grouping
     for s in 1:period
-        idxs = [t for t in 1:n if seasons[t] == s]
-        vals = [xf[t] for t in idxs if isfinite(xf[t])]
+        idxs = s:period:n
+        vals = Float64[xf[t] for t in idxs if isfinite(xf[t])]
         m = isempty(vals) ? NaN : mean(vals)
-        v = length(vals) > 1 ? std(vals) : NaN
-        sv = (isfinite(v) && v > 0.0) ? v : 1.0
+        v = length(vals) > 1 ? std(vals) : 0.0
+        sv = (isfinite(v) && v > 0.0) ? v : 0.0
         for t in idxs
             mu[t] = m
             sd[t] = sv
         end
     end
-    anom = [(isfinite(xf[t]) && isfinite(mu[t])) ? (xf[t] - mu[t]) / sd[t] : NaN for t in 1:n]
+    anom = Vector{Float64}(undef, n)
+    @inbounds for t in 1:n
+        if isfinite(xf[t]) && isfinite(mu[t])
+            anom[t] = sd[t] > 0.0 ? (xf[t] - mu[t]) / sd[t] : 0.0
+        else
+            anom[t] = NaN
+        end
+    end
     return _SeasonalAnomalyModel(mu, sd, anom, min_shift)
 end
 
@@ -81,28 +98,26 @@ function _apply_seasonal_anomaly_index(model::_SeasonalAnomalyModel, idx::Abstra
     out = Vector{Float64}(undef, n)
     @inbounds for t in 1:n
         a = model.anomaly[idx[t]]
-        out[t] = isfinite(a) ? model.mu[t] + model.sd[t] * a : NaN
+        out[t] = (isfinite(a) && isfinite(model.mu[t])) ? (model.mu[t] + model.sd[t] * a) : NaN
     end
     return out
 end
 
 function _sample_seasonal_anomaly(model::_SeasonalAnomalyModel, rng::AbstractRNG)
     n = length(model.mu)
-    n <= 2 && return copy(model.mu)
-    lo = min(model.min_shift, max(1, (n - 1) ÷ 2))
-    hi = max(lo, n - lo)
-    # Match circular shift convention: idx[t] = ((t + shift - 1) % n) + 1
+    lo = model.min_shift
+    hi = n - model.min_shift
     shift = rand(rng, lo:hi)
     out = Vector{Float64}(undef, n)
     @inbounds for t in 1:n
         src = mod1(t + shift, n)
         a = model.anomaly[src]
-        out[t] = isfinite(a) ? model.mu[t] + model.sd[t] * a : NaN
+        out[t] = (isfinite(a) && isfinite(model.mu[t])) ? (model.mu[t] + model.sd[t] * a) : NaN
     end
     return out
 end
 
-function generate_surrogate(surr::SeasonalAnomalyShift, x::AbstractVector{<:Real}, rng::AbstractRNG)
+function generate_surrogate(surr::SeasonalAnomalyShift, x::AbstractVector, rng::AbstractRNG)
     model = _fit_seasonal_anomaly(x, surr.period, surr.min_shift)
     return _sample_seasonal_anomaly(model, rng)
 end

@@ -46,8 +46,7 @@ end
 
 Nonparametric uncertainty summary for discrete Rényi (or Conditional Rényi) Transfer Entropy.
 Contains both raw percentile and bias-corrected pivotal intervals; under `interval = :auto`,
-`ci_low`/`ci_high` use pivotal intervals for `q < 1` (correcting upward sparse-tail bias)
-and percentile intervals for `q >= 1`.
+`ci_low`/`ci_high` use bias-corrected `:pivotal` intervals across all discrete Rényi orders `q`.
 """
 struct TEUncertaintyResult
     te::Float64
@@ -250,6 +249,9 @@ function bartlett_ess_ratio(v::AbstractVector{<:Real}; max_lag::Int=15, min_rati
     n < 10 && return 1.0
     μ = mean(y)
     yc = y .- μ
+    max_abs = maximum(abs, yc)
+    max_abs == 0.0 && return 1.0
+    yc ./= max_abs
     v0 = dot(yc, yc)
     v0 <= 1e-15 && return 1.0
     L = min(max_lag, div(n, 4))
@@ -269,8 +271,8 @@ end
     weighted_renyi_entropy(weights, q::Real; base::Real=2.0) -> Float64
 
 Compute discrete order-`q` Rényi entropy from non-negative unnormalized cell weights
-`weights` (any iterable of `Real`, e.g., vector or `values(dict)`), using the exact same
-log-sum-exp and near-Shannon `expm1`/`log1p` stabilization as `renyi_entropy`.
+`weights` (any iterable of `Real`, e.g., vector or `values(dict)`), using overflow-safe
+weight rescaling, log-sum-exp stabilization, and near-Shannon `expm1`/`log1p` evaluation.
 """
 function weighted_renyi_entropy(weights, q::Real; base::Real=2.0)
     qf = Float64(q)
@@ -278,23 +280,34 @@ function weighted_renyi_entropy(weights, q::Real; base::Real=2.0)
     (isfinite(qf) && qf > 0.0) || throw(ArgumentError("Rényi order q must be finite and > 0 (got $q)."))
     (isfinite(bf) && bf > 1.0) || throw(ArgumentError("Logarithm base must be finite and > 1 (got $base)."))
 
-    total_w = 0.0
+    max_w = 0.0
     for w in weights
         wf = Float64(w)
         (isfinite(wf) && wf >= 0.0) || throw(ArgumentError("Weights must be finite and non-negative (got $w)."))
-        total_w += wf
+        if wf > max_w
+            max_w = wf
+        end
     end
-    total_w <= 0.0 && return NaN
+    max_w == 0.0 && return NaN
+
+    # Only rescale weights when extreme (> 1e150 or < 1e-150) so normal weights preserve 0-2 ULP parity
+    inv_max = (max_w > 1e150 || max_w < 1e-150) ? (1.0 / max_w) : 1.0
+    total_scaled = 0.0
+    for w in weights
+        wf = Float64(w)
+        wf > 0.0 && (total_scaled += wf * inv_max)
+    end
+    total_scaled <= 0.0 && return NaN
 
     inv_logb = 1.0 / log(bf)
-    inv_w = 1.0 / total_w
+    inv_tot = 1.0 / total_scaled
 
     if abs(qf - 1.0) < SHANNON_TOL
         h = 0.0
         for w in weights
             wf = Float64(w)
             if wf > 0.0
-                p = wf * inv_w
+                p = inv_max == 1.0 ? (wf * inv_tot) : ((wf * inv_max) * inv_tot)
                 h -= p * log(p)
             end
         end
@@ -305,30 +318,45 @@ function weighted_renyi_entropy(weights, q::Real; base::Real=2.0)
         for w in weights
             wf = Float64(w)
             if wf > 0.0
-                p = wf * inv_w
+                p = inv_max == 1.0 ? (wf * inv_tot) : ((wf * inv_max) * inv_tot)
                 delta += p * expm1(ϵ * log(p))
             end
         end
         return (-log1p(delta) / ϵ) * inv_logb
     else
-        amax = -Inf
+        max_lp = -Inf
         for w in weights
             wf = Float64(w)
             if wf > 0.0
-                a = qf * log(wf * inv_w)
-                if a > amax
-                    amax = a
+                p = inv_max == 1.0 ? (wf * inv_tot) : ((wf * inv_max) * inv_tot)
+                lp = log(p)
+                if lp > max_lp
+                    max_lp = lp
                 end
             end
         end
-        s = 0.0
-        for w in weights
-            wf = Float64(w)
-            if wf > 0.0
-                s += exp(qf * log(wf * inv_w) - amax)
+        amax = qf * max_lp
+        if isfinite(amax)
+            s = 0.0
+            for w in weights
+                wf = Float64(w)
+                if wf > 0.0
+                    p = inv_max == 1.0 ? (wf * inv_tot) : ((wf * inv_max) * inv_tot)
+                    s += exp(qf * log(p) - amax)
+                end
             end
+            return ((amax + log(s)) / (1.0 - qf)) * inv_logb
+        else
+            s = 0.0
+            for w in weights
+                wf = Float64(w)
+                if wf > 0.0
+                    p = inv_max == 1.0 ? (wf * inv_tot) : ((wf * inv_max) * inv_tot)
+                    s += exp(qf * (log(p) - max_lp))
+                end
+            end
+            return ((-max_lp / (1.0 - 1.0 / qf)) + log(s) / (1.0 - qf)) * inv_logb
         end
-        return ((amax + log(s)) / (1.0 - qf)) * inv_logb
     end
 end
 
@@ -595,26 +623,43 @@ function weighted_gcopula_te(
         end
     end
     S ./= sw
-    for i in 1:d
+    s_ff = S[1, 1]
+    s_ff <= 1e-12 && return 0.0
+    # Regularize predictor covariance only (matches _raw_gcopula_te to ~1 ULP)
+    for i in 2:d
         S[i, i] += reg
     end
 
-    idx_ny = has_z ? (1, 2, 4) : (1, 2)
-    idx_yx = has_z ? (2, 3, 4) : (2, 3)
-    idx_y  = has_z ? (2, 4)    : (2,)
+    if !has_z
+        s_yy = S[2, 2]; s_yx = S[2, 3]; s_xx = S[3, 3]
+        c_y = S[1, 2]; c_x = S[1, 3]
+        s_yy <= 1e-12 && return 0.0
+        rss_red = max(1e-12, s_ff - (c_y * c_y) / s_yy)
+        d2 = s_yy * s_xx - s_yx * s_yx
+        d2 <= 1e-12 && return 0.0
+        by = (s_xx * c_y - s_yx * c_x) / d2
+        bx = (-s_yx * c_y + s_yy * c_x) / d2
+        rss_full = max(1e-12, s_ff - (by * c_y + bx * c_x))
+    else
+        s_yy = S[2, 2]; s_yz = S[2, 4]; s_zz = S[4, 4]
+        c_y = S[1, 2]; c_z = S[1, 4]; c_x = S[1, 3]
+        d2 = s_yy * s_zz - s_yz * s_yz
+        d2 <= 1e-12 && return 0.0
+        by_r = (s_zz * c_y - s_yz * c_z) / d2
+        bz_r = (-s_yz * c_y + s_yy * c_z) / d2
+        rss_red = max(1e-12, s_ff - (by_r * c_y + bz_r * c_z))
 
-    S_ny = S[collect(idx_ny), collect(idx_ny)]
-    S_yx = S[collect(idx_yx), collect(idx_yx)]
-    S_y  = S[collect(idx_y),  collect(idx_y)]
+        A = [s_yy      s_yz      S[2, 3];
+             s_yz      s_zz      S[4, 3];
+             S[2, 3]   S[4, 3]   S[3, 3]]
+        rhs = [c_y, c_z, c_x]
+        F = cholesky(Symmetric(A); check = false)
+        issuccess(F) || return 0.0
+        coef = F \ rhs
+        rss_full = max(1e-12, s_ff - dot(coef, rhs))
+    end
 
-    # Use logdet safely via Cholesky / logabsdet
-    ld_ny, s_ny = logabsdet(S_ny)
-    ld_yx, s_yx = logabsdet(S_yx)
-    ld_all, s_all = logabsdet(S)
-    ld_y, s_y = logabsdet(S_y)
-    (s_ny > 0 && s_yx > 0 && s_all > 0 && s_y > 0) || return NaN
-
-    te_nats = 0.5 * (ld_ny + ld_yx - ld_all - ld_y)
+    te_nats = 0.5 * log(rss_red / rss_full)
     return max(0.0, te_nats) / log(bf)
 end
 
@@ -666,10 +711,10 @@ end
 Compute Efron's (1987) Bias-Corrected and Accelerated (BCa) confidence interval using
 bootstrap replications `draws` and leave-one-block-out jackknife estimates `jackknife_vals`.
 
-Note (Exp 17): Block-BCa improves coverage and sharpness over raw percentile intervals on
-low-bias continuous estimators such as `gcopula_te_uncertainty`, whereas on strongly
-upward-biased discrete TE (`te_uncertainty`) basic `:pivotal` intervals are preferred
-because BCa cannot extrapolate below `minimum(draws)`.
+Note: Block-BCa improves coverage and sharpness over raw percentile intervals on low-bias
+continuous estimators such as `gcopula_te_uncertainty`, whereas on strongly upward-biased
+discrete TE (`te_uncertainty`) basic `:pivotal` intervals are preferred because BCa
+cannot extrapolate below `minimum(draws)`.
 """
 function block_bca_interval(
     te_hat::Real,
@@ -684,6 +729,11 @@ function block_bca_interval(
     jfin = Float64[Float64(v) for v in jackknife_vals if isfinite(v)]
     (isempty(fin) || length(jfin) < 3 || !isfinite(th)) &&
         return (low = NaN, high = NaN, z0 = NaN, acceleration = NaN)
+
+    # Degenerate all-equal draws: return point mass cleanly with z0 = 0, a = 0
+    if maximum(fin) - minimum(fin) <= 1e-15 * max(1.0, abs(th))
+        return (low = fin[1], high = fin[1], z0 = 0.0, acceleration = 0.0)
+    end
 
     B = length(fin)
     c_lt = count(<(th), fin)
@@ -739,8 +789,7 @@ or **Arimoto–Rényi** (`estimator=:arimoto`) Transfer Entropy using aligned se
 resampling (`BlockBayesianBootstrap` or `SeasonBlockBootstrap`).
 
 - `interval = :auto` selects bias-corrected `:pivotal` intervals across all discrete Rényi orders
-  (Exp 17 showed `:pivotal` achieves 86%–93% coverage across `q = 0.5, 1.0, 2.0`, outperforming
-  both raw `:percentile` and `:bca` on finite-sample upward-biased discrete TE). Both
+  (correcting upward finite-sample histogram bias across `q < 1`, `q = 1`, and `q > 1`). Both
   `ci_percentile` and `ci_pivotal` are always returned.
 """
 function te_uncertainty(
@@ -804,11 +853,11 @@ function te_uncertainty(
     rev_te = if bidirectional && neff > 0
         estimator === :arimoto ?
             weighted_arimoto_te(
-                sy, sx, ones(Float64, T); q=qf, k=k, l=l, h=h, target_lag=target_lag,
+                sy, sx, ones(Float64, T); q=qf, k=l, l=k, h=h, target_lag=target_lag,
                 τx=τy, τy=τx, sz=sz, m=m, τz=τz, base=bf,
             ) :
             weighted_renyi_te(
-                sy, sx, ones(Float64, T); q=qf, k=k, l=l, h=h, target_lag=target_lag,
+                sy, sx, ones(Float64, T); q=qf, k=l, l=k, h=h, target_lag=target_lag,
                 τx=τy, τy=τx, sz=sz, m=m, τz=τz, base=bf,
             )
     else
@@ -816,15 +865,22 @@ function te_uncertainty(
     end
 
     nblk, block_of_t = _make_time_blocks(T, method.block_len)
+    if neff > 0
+        inf_blocks = length(unique(block_of_t[t] for t in valid_t))
+        inf_blocks >= 2 || throw(ArgumentError(
+            "Block resampling requires at least 2 blocks with valid transitions " *
+            "(got $inf_blocks with block_len=$(method.block_len) on series length $T); reduce block_len."
+        ))
+    end
     draws = fill(NaN, n_draws)
     net_draws = bidirectional ? fill(NaN, n_draws) : Float64[]
     w_time = Vector{Float64}(undef, T)
     bw = Vector{Float64}(undef, nblk)
 
-    # Pre-extract reverse columns once when bidirectional
+    # Pre-extract reverse columns once when bidirectional (swap k <-> l and τx <-> τy)
     if bidirectional
         ryfut, rypast, rxpast, rzpast, rvalid_t = _build_te_columns_with_t(
-            sy, sx; k=k, l=l, h=h, target_lag=target_lag, τx=τy, τy=τx, sz=sz, m=m, τz=τz,
+            sy, sx; k=l, l=k, h=h, target_lag=target_lag, τx=τy, τy=τx, sz=sz, m=m, τz=τz,
         )
         r_neff = length(ryfut)
     else
@@ -975,8 +1031,13 @@ function gcopula_te_uncertainty(
             NaN, lvl, h, nv, nblk, n_draws, rev_te, NaN, (NaN, NaN), NaN, fill(NaN, n_draws),
         )
     end
+    inf_blocks = length(unique(block_of_t[t] for t in valid_ts))
+    inf_blocks >= 2 || throw(ArgumentError(
+        "Block resampling requires at least 2 blocks with valid transitions " *
+        "(got $inf_blocks with block_len=$(method.block_len) on series length $T); reduce block_len."
+    ))
 
-    # Orthogonalize Y_fut and X_past on C = [1, Y_past (, Z_past)] for exact partial correlation & score ESS
+    # Orthogonalize Y_fut and X_past on C = [1, Y_past (, Z_past)] via rank-revealing QR
     nc = dz + 1
     C = ones(Float64, nv, nc)
     yv = Vector{Float64}(undef, nv)
@@ -987,21 +1048,34 @@ function gcopula_te_uncertainty(
         C[r, 2] = gy[t - target_lag]
         gz !== nothing && (C[r, 3] = gz[t])
     end
-    qrC = qr(C)
-    ry = yv .- C * (qrC \ yv)
-    rx = xv .- C * (qrC \ xv)
-    ρ_raw = cor(ry, rx)
-    ρ = isfinite(ρ_raw) ? clamp(ρ_raw, -0.999999, 0.999999) : 0.0
+    Fc = qr(C, ColumnNorm())
+    Rc = Fc.R
+    dmax = maximum(abs(Rc[j, j]) for j in 1:min(nv, nc))
+    rk = dmax > 1e-14 ? count(j -> abs(Rc[j, j]) > max(nv, nc) * eps(Float64) * dmax * 100.0, 1:min(nv, nc)) : 0
+    if rk > 0
+        Qc = Matrix(Fc.Q)[:, 1:rk]
+        ry = yv .- Qc * (Qc' * yv)
+        rx = xv .- Qc * (Qc' * xv)
+    else
+        ry = yv .- mean(yv)
+        rx = xv .- mean(xv)
+    end
+    ρ = if std(ry) <= 1e-12 || std(rx) <= 1e-12
+        0.0
+    else
+        ρ_raw = cor(ry, rx)
+        isfinite(ρ_raw) ? clamp(ρ_raw, -0.999999, 0.999999) : 0.0
+    end
     κ = bartlett_ess_ratio(rx .* ry; max_lag=max_lag)
     n_eff = max(Float64(dz + 4), κ * nv)
 
     # Ince et al. (2017) digamma finite-sample bias correction at N_eff
     te_bc = te_hat - gcopula_bias(n_eff, dz; base=bf)
 
-    # Analytic Fisher-z interval under N_eff (exact normal quantile via erfcinv / inverse normal)
+    # Analytic Fisher-z interval under N_eff (exact DoF = N_eff - dz - 3)
     z_crit = _norm_quantile(0.5 * (1.0 + lvl))
     z_hat = atanh(ρ)
-    se_z = 1.0 / sqrt(max(n_eff - dz - 2.0, 2.0))
+    se_z = 1.0 / sqrt(max(n_eff - dz - 3.0, 1.0))
     # Map [z_hat - z_crit*se_z, z_hat + z_crit*se_z] to TE = -0.5 * log_b(1 - ρ^2)
     z_lo = z_hat - z_crit * se_z
     z_hi = z_hat + z_crit * se_z
@@ -1103,15 +1177,24 @@ function pairwise_te_uncertainty(
     prior_edge_prob::Real=0.5,
     rng::AbstractRNG=Random.default_rng(),
 )
+    Base.require_one_based_indexing(Y)
     T, M = size(Y)
+    M >= 2 || throw(ArgumentError("Y must have at least 2 columns (got $M)."))
     length(names) == M || throw(DimensionMismatch("names length must match number of columns ($M)."))
     mode in (:gcopula, :discrete) || throw(ArgumentError("mode must be :gcopula or :discrete (got $mode)."))
+    interval in (:auto, :percentile, :pivotal) ||
+        throw(ArgumentError("interval must be :auto, :percentile, or :pivotal (got $interval)."))
+    top_k >= 1 || throw(ArgumentError("top_k must be >= 1 (got $top_k)."))
     lvl = Float64(level)
     qf = Float64(q)
     bf = Float64(base)
+    (0.0 < lvl < 1.0) || throw(ArgumentError("level must lie strictly in (0, 1) (got $level)."))
     n_draws >= 10 || throw(ArgumentError("n_draws must be >= 10."))
 
     nblk, block_of_t = _make_time_blocks(T, method.block_len)
+    nblk >= 2 || throw(ArgumentError(
+        "Block resampling requires at least 2 blocks (got $nblk with block_len=$(method.block_len) on series length $T); reduce block_len."
+    ))
     W_mat = Matrix{Float64}(undef, T, n_draws)
     w_tmp = Vector{Float64}(undef, T)
     bw_tmp = Vector{Float64}(undef, nblk)
@@ -1164,7 +1247,7 @@ function pairwise_te_uncertainty(
                 )
             end
             cp, cv, _, _ = _compute_intervals(te_mat[i, j], vec(@view(draws3[i, j, :])), lvl)
-            use_m = interval == :auto ? (qf < 1.0 ? :pivotal : :percentile) : interval
+            use_m = interval == :auto ? :pivotal : interval
             ci_lo[i, j], ci_hi[i, j] = use_m == :pivotal ? cv : cp
         end
     end
@@ -1184,13 +1267,28 @@ function pairwise_te_uncertainty(
         p_dir[i, j] = tot > 0 ? cnt / tot : NaN
     end
 
-    top_cnt = zeros(Int, M, M)
+    top_cnt = zeros(Float64, M, M)
     net_draws = fill(NaN, M, n_draws)
     for s in 1:n_draws
         pairs_s = [(i, j, draws3[i, j, s]) for i in 1:M, j in 1:M if i != j && isfinite(draws3[i, j, s])]
-        sort!(pairs_s; by=x -> x[3], rev=true)
-        for (i, j, _) in pairs_s[1:min(top_k, length(pairs_s))]
-            top_cnt[i, j] += 1
+        np = length(pairs_s)
+        if np > 0
+            sort!(pairs_s; by=x -> x[3], rev=true)
+            k_eff = min(top_k, np)
+            v_cut = pairs_s[k_eff][3]
+            tol_tie = 1e-15 * max(1.0, abs(v_cut))
+            above = [p for p in pairs_s if p[3] > v_cut + tol_tie]
+            tied  = [p for p in pairs_s if abs(p[3] - v_cut) <= tol_tie]
+            for (i, j, _) in above
+                top_cnt[i, j] += 1.0
+            end
+            rem = k_eff - length(above)
+            if rem > 0 && !isempty(tied)
+                credit = rem / length(tied)
+                for (i, j, _) in tied
+                    top_cnt[i, j] += credit
+                end
+            end
         end
         for i in 1:M
             vals = [draws3[i, j, s] - draws3[j, i, s] for j in 1:M if j != i && isfinite(draws3[i, j, s]) && isfinite(draws3[j, i, s])]
@@ -1247,8 +1345,10 @@ function uncertainty_screen_predictors(
     max_lag::Int=15,
     rng::AbstractRNG=Random.default_rng(),
 )
+    Base.require_one_based_indexing(Y)
     _, M = size(Y)
     1 <= target_idx <= M || throw(BoundsError("target_idx ($target_idx) out of 1:$M."))
+    top_k >= 1 || throw(ArgumentError("top_k must be >= 1 (got $top_k)."))
     mode in (:pip, :lcb_gcop, :lcb_renyi) ||
         throw(ArgumentError("mode must be :pip, :lcb_gcop, or :lcb_renyi (got $mode)."))
     lq = Float64(lcb_quantile)
@@ -1296,7 +1396,9 @@ function uncertainty_screen_predictors(
         end
     end
 
-    k_use = min(top_k, M - 1)
-    ord = sortperm(scores; rev=true)[1:k_use]
+    cand = [i for i in 1:M if i != target_idx && isfinite(scores[i])]
+    sort!(cand; by = i -> scores[i], rev = true)
+    k_use = min(top_k, length(cand))
+    ord = cand[1:k_use]
     return (indices = ord, scores = scores[ord], weights = wts[ord])
 end

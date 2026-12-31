@@ -77,22 +77,26 @@ function _arimoto_row_logpower(p::Matrix{Float64}, s::Vector{Float64}, q::Float6
         end
     else
         @inbounds for i in 1:nrows
-            m = -Inf
+            # Factor out max_logp BEFORE multiplying by q to prevent overflow for huge q (e.g. q=1e308)!
+            max_lp = -Inf
             for j in 1:ncols
                 pij = p[i, j]
                 if pij > 0.0
-                    v = q * log(pij)
-                    if v > m; m = v; end
+                    lp = log(pij)
+                    if lp > max_lp; max_lp = lp; end
                 end
             end
             acc = 0.0
             for j in 1:ncols
                 pij = p[i, j]
                 if pij > 0.0
-                    acc += exp(q * log(pij) - m)
+                    diff_lp = log(pij) - max_lp
+                    acc += diff_lp == 0.0 ? 1.0 : exp(q * diff_lp)
                 end
             end
-            l[i] = (m + log(acc)) - q * log(s[i])
+            # log(sum_j (p_ij / s_i)^q) / q = (max_lp - log(s_i)) + log(acc) / q
+            # Wait: caller divides by q for a_i; store scaled value safely when q is huge
+            l[i] = isfinite(q * (max_lp - log(s[i]))) ? (q * (max_lp - log(s[i])) + log(acc)) : NaN
         end
     end
     return l
@@ -135,9 +139,34 @@ function _arimoto_entropy_one_nats(p::Matrix{Float64}, s::Vector{Float64}, w::Ve
     else
         wmax = maximum(w)
         wn = w ./ wmax
-        l = _arimoto_row_logpower(p, s, q)
-        a = l ./ q
         delta = q - 1.0
+        # Compute a_i = log(||p_i / s_i||_q) directly so huge q (e.g. 1.7e308) NEVER overflows!
+        nrows, ncols = size(p)
+        a = if abs(delta) < 0.5
+            _arimoto_row_logpower(p, s, q) ./ q
+        else
+            avec = Vector{Float64}(undef, nrows)
+            @inbounds for i in 1:nrows
+                max_lp = -Inf
+                for j in 1:ncols
+                    pij = p[i, j]
+                    if pij > 0.0
+                        lp = log(pij)
+                        if lp > max_lp; max_lp = lp; end
+                    end
+                end
+                acc = 0.0
+                for j in 1:ncols
+                    pij = p[i, j]
+                    if pij > 0.0
+                        diff_lp = log(pij) - max_lp
+                        acc += diff_lp == 0.0 ? 1.0 : exp(q * diff_lp)
+                    end
+                end
+                avec[i] = (max_lp - log(s[i])) + log(acc) / q
+            end
+            avec
+        end
         if abs(delta) < 0.5
             # Cancellation-free outer expectation: all a_i share the sign of -delta
             ws = sum(wn)
@@ -153,7 +182,9 @@ function _arimoto_entropy_one_nats(p::Matrix{Float64}, s::Vector{Float64}, w::Ve
             log_w = log.(wn[keep])
             log_eq = _arimoto_logsumexp([a[i] + log(wn[i]) for i in keep]) - _arimoto_logsumexp(log_w)
         end
-        return -(q / delta) * log_eq
+        # Use -(q / delta) for normal q (exact 0-2 ULP parity near q=1),
+        # and -(1 / (1 - 1/q)) only for extreme q > 1e150 to avoid overflow
+        return q > 1e150 ? (-(1.0 / (1.0 - 1.0 / q)) * log_eq) : (-(q / delta) * log_eq)
     end
 end
 
@@ -356,8 +387,12 @@ function weighted_arimoto_te(
     base::Real=2.0,
 )
     qf = Float64(q); bf = Float64(base)
+    (isfinite(qf) && qf > 0.0) || throw(ArgumentError("Order q must be finite and > 0 (got $q)."))
+    (isfinite(bf) && bf > 1.0) || throw(ArgumentError("base must be finite and > 1 (got $base)."))
     wf = Float64.(weights)
     length(wf) == length(sy) || throw(DimensionMismatch("weights must have length $(length(sy))."))
+    all(w -> isfinite(w) && w >= 0.0, wf) ||
+        throw(ArgumentError("weights must be finite and non-negative."))
     yfut, ypast, xpast, zpast, valid_t = _build_te_columns_with_t(
         sx, sy; k=k, l=l, h=h, target_lag=target_lag, τx=τx, τy=τy, sz=sz, m=m, τz=τz,
     )
@@ -743,9 +778,10 @@ end
 
 Structured output of `threshold_profile`: exceedance TE across a sorted ladder of
 thresholds `u`, showing **where in the outcome distribution** a driver acts via
-`normalised` (`T_{E_u} / H(E_u | H_0)` ∈ `[0, 1]`), exact Shannon `share` (`T_{E_u} / T_total`
-at `q = 1`, `arte` CLAIM-034), and family-wise `stepdown_maxt` adjusted p-values (`p_adj`)
-computed on shared surrogate draws.
+`normalised` (`T_{E_u} / H(E_u | H_0)`, guaranteed in `[0, 1]` for `:arimoto` and for
+Shannon `q = 1`; unconstrained for `:jizba` at `q != 1`), exact Shannon `share`
+(`T_{E_u} / T_total` at `q = 1`, `arte` CLAIM-034), and family-wise `stepdown_maxt`
+adjusted p-values (`p_adj`) computed on shared surrogate draws.
 """
 struct ThresholdProfileResult
     thresholds::Vector{Float64}
@@ -781,9 +817,10 @@ function Base.show(io::IO, r::ThresholdProfileResult)
     end
 end
 
-# Build aligned columns where yfut is binary exceedance 1(y[t+h] >= threshold) in {1, 2},
-# while ypast keeps the FULL uncoarsened sy encoding (avoiding arte CLAIM-032 leakage!)
-function _build_exceedance_columns(
+# Build aligned columns (and valid origin indices `valid_t`) where yfut is binary exceedance
+# 1(y[t+h] >= threshold) in {1, 2}, while ypast keeps the FULL uncoarsened sy encoding
+# (avoiding arte CLAIM-032 leakage!)
+function _build_exceedance_columns_with_t(
     sx::Vector{Int},
     sy_hist::Vector{Int},
     y_raw::AbstractVector{<:Real},
@@ -798,13 +835,32 @@ function _build_exceedance_columns(
     m::Int=1,
     τz::Int=1,
 )
+    Base.require_one_based_indexing(sx, sy_hist, y_raw)
     n = length(y_raw)
+    length(sx) == n || throw(DimensionMismatch("sx and y must have equal length ($n vs $(length(sx)))."))
+    length(sy_hist) == n || throw(DimensionMismatch("sy and y must have equal length ($n vs $(length(sy_hist)))."))
+    if sz !== nothing
+        Base.require_one_based_indexing(sz)
+        length(sz) == n || throw(DimensionMismatch("z must have equal length to x and y ($n vs $(length(sz)))."))
+    end
+    k >= 1 || throw(ArgumentError("k must be >= 1 (got $k)."))
+    l >= 1 || throw(ArgumentError("l must be >= 1 (got $l)."))
+    h >= 1 || throw(ArgumentError("h must be >= 1 (got $h)."))
+    target_lag >= 0 || throw(ArgumentError("target_lag must be >= 0 (got $target_lag)."))
+    τx >= 1 || throw(ArgumentError("τx must be >= 1 (got $τx)."))
+    τy >= 1 || throw(ArgumentError("τy must be >= 1 (got $τy)."))
+    if sz !== nothing
+        m >= 1 || throw(ArgumentError("m must be >= 1 (got $m)."))
+        τz >= 1 || throw(ArgumentError("τz must be >= 1 (got $τz)."))
+    end
+    isfinite(threshold) || throw(ArgumentError("threshold must be finite (got $threshold)."))
+
     max_y_back = target_lag + (k - 1) * τy
     max_x_back = (l - 1) * τx
     max_z_back = sz === nothing ? 0 : (m - 1) * τz
     t_start = 1 + max(max_y_back, max_x_back, max_z_back)
     t_end = n - h
-    t_end < t_start && return (Int[], Vector{Vector{Int}}(), Vector{Vector{Int}}(), Vector{Vector{Int}}())
+    t_end < t_start && return (Int[], Vector{Vector{Int}}(), Vector{Vector{Int}}(), Vector{Vector{Int}}(), Int[])
 
     valid_t = Int[]
     @inbounds for t in t_start:t_end
@@ -842,6 +898,27 @@ function _build_exceedance_columns(
             for j in 1:m; zpast[j][idx] = sz[t - (j - 1) * τz]; end
         end
     end
+    return (yfut, ypast, xpast, zpast, valid_t)
+end
+
+function _build_exceedance_columns(
+    sx::Vector{Int},
+    sy_hist::Vector{Int},
+    y_raw::AbstractVector{<:Real},
+    threshold::Float64;
+    k::Int=1,
+    l::Int=1,
+    h::Int=1,
+    target_lag::Int=0,
+    τx::Int=1,
+    τy::Int=1,
+    sz::Union{Nothing, Vector{Int}}=nothing,
+    m::Int=1,
+    τz::Int=1,
+)
+    yfut, ypast, xpast, zpast, _ = _build_exceedance_columns_with_t(
+        sx, sy_hist, y_raw, threshold; k, l, h, target_lag, τx, τy, sz, m, τz,
+    )
     return (yfut, ypast, xpast, zpast)
 end
 
@@ -916,9 +993,36 @@ function exceedance_te(
     nboot::Int=100,
     rng::AbstractRNG=Random.default_rng(),
 )
+    Base.require_one_based_indexing(x, y)
+    n = length(y)
+    length(x) == n || throw(DimensionMismatch("x and y must have equal length."))
+    if z !== nothing
+        Base.require_one_based_indexing(z)
+        length(z) == n || throw(DimensionMismatch("z must have equal length to x and y."))
+    end
     estimator in (:arimoto, :jizba) || throw(ArgumentError("estimator must be :arimoto or :jizba."))
     qf = Float64(q); bf = Float64(base); thr = Float64(threshold)
+    (isfinite(qf) && qf > 0.0) || throw(ArgumentError("Order q must be finite and > 0 (got $q)."))
+    (isfinite(bf) && bf > 1.0) || throw(ArgumentError("base must be finite and > 1 (got $base)."))
+    isfinite(thr) || throw(ArgumentError("threshold must be finite (got $threshold)."))
+    k >= 1 || throw(ArgumentError("k must be >= 1 (got $k)."))
+    l >= 1 || throw(ArgumentError("l must be >= 1 (got $l)."))
+    h >= 1 || throw(ArgumentError("h must be >= 1 (got $h)."))
+    target_lag >= 0 || throw(ArgumentError("target_lag must be >= 0 (got $target_lag)."))
+    τx >= 1 || throw(ArgumentError("τx must be >= 1 (got $τx)."))
+    τy >= 1 || throw(ArgumentError("τy must be >= 1 (got $τy)."))
+    if z !== nothing
+        m >= 1 || throw(ArgumentError("m must be >= 1 (got $m)."))
+        τz >= 1 || throw(ArgumentError("τz must be >= 1 (got $τz)."))
+    end
+    nboot >= 0 || throw(ArgumentError("nboot must be >= 0 (got $nboot)."))
+
     surr = surrogate === nothing ? (z === nothing ? CircularShift(14) : ConditionalShuffle()) : surrogate
+    if nboot > 0 && (surr isa PhaseRandomize || surr isa SeasonalAnomalyShift) && encoder isa PreEncoded
+        throw(ArgumentError(
+            "$(typeof(surr)) produces continuous surrogate series and cannot be combined with PreEncoded()."
+        ))
+    end
     sx = encode(encoder, x)
     sy_hist = encode(encoder_y, y)
     sz = z === nothing ? nothing : encode(encoder_z, z)
@@ -1007,6 +1111,13 @@ function threshold_profile(
     p_adjust::Symbol=:stepdown,
     rng::AbstractRNG=Random.default_rng(),
 )
+    Base.require_one_based_indexing(x, y)
+    n = length(y)
+    length(x) == n || throw(DimensionMismatch("x and y must have equal length."))
+    if z !== nothing
+        Base.require_one_based_indexing(z)
+        length(z) == n || throw(DimensionMismatch("z must have equal length to x and y."))
+    end
     estimator in (:arimoto, :jizba) || throw(ArgumentError("estimator must be :arimoto or :jizba."))
     p_adjust in (:stepdown, :maxt, :holm, :bh, :by, :none) ||
         throw(ArgumentError("p_adjust must be :stepdown, :maxt, :holm, :bh, :by, or :none."))
@@ -1017,12 +1128,38 @@ function threshold_profile(
         throw(ArgumentError("thresholds must be strictly increasing."))
 
     qf = Float64(q); bf = Float64(base)
+    (isfinite(qf) && qf > 0.0) || throw(ArgumentError("Order q must be finite and > 0 (got $q)."))
+    (isfinite(bf) && bf > 1.0) || throw(ArgumentError("base must be finite and > 1 (got $base)."))
+    k >= 1 || throw(ArgumentError("k must be >= 1 (got $k)."))
+    l >= 1 || throw(ArgumentError("l must be >= 1 (got $l)."))
+    h >= 1 || throw(ArgumentError("h must be >= 1 (got $h)."))
+    target_lag >= 0 || throw(ArgumentError("target_lag must be >= 0 (got $target_lag)."))
+    τx >= 1 || throw(ArgumentError("τx must be >= 1 (got $τx)."))
+    τy >= 1 || throw(ArgumentError("τy must be >= 1 (got $τy)."))
+    if z !== nothing
+        m >= 1 || throw(ArgumentError("m must be >= 1 (got $m)."))
+        τz >= 1 || throw(ArgumentError("τz must be >= 1 (got $τz)."))
+    end
+    nboot >= 0 || throw(ArgumentError("nboot must be >= 0 (got $nboot)."))
+
     surr = surrogate === nothing ? (z === nothing ? CircularShift(14) : ConditionalShuffle()) : surrogate
+    if nboot > 0 && (surr isa PhaseRandomize || surr isa SeasonalAnomalyShift) && encoder isa PreEncoded
+        throw(ArgumentError(
+            "$(typeof(surr)) produces continuous surrogate series and cannot be combined with PreEncoded()."
+        ))
+    end
     sx = encode(encoder, x)
     sy = encode(encoder_y, y)
     sz = z === nothing ? nothing : encode(encoder_z, z)
-    yfin = Float64[Float64(v) for v in y if isfinite(Float64(v))]
-    rates = [mean(v -> v >= u, yfin) for u in thrs]
+
+    # Single shared exceedance alignment mask (matches exceedance_te identically!)
+    _, yp_ex, xp_ex, zp_ex, vt_ex = _build_exceedance_columns_with_t(
+        sx, sy, y, thrs[1]; k, l, h, target_lag, τx, τy, sz, m, τz,
+    )
+    ne_ex = length(vt_ex)
+    y_rate_vec = ne_ex > 0 ? Float64[Float64(y[t + h]) for t in vt_ex] :
+                             Float64[Float64(v) for v in y if isfinite(Float64(v))]
+    rates = isempty(y_rate_vec) ? fill(NaN, length(thrs)) : [mean(v -> v >= u, y_rate_vec) for u in thrs]
 
     # Total target TE
     tot_te, neff = estimator === :arimoto ?
@@ -1034,68 +1171,87 @@ function threshold_profile(
     nt = length(thrs)
     tes = Vector{Float64}(undef, nt)
     hrs = Vector{Float64}(undef, nt)
+    yf_thrs = [Int[Float64(y[vt_ex[i] + h]) >= thrs[j] ? 2 : 1 for i in 1:ne_ex] for j in 1:nt]
     for j in 1:nt
-        tes[j], hrs[j], _ = _eval_exceedance_raw(
-            sx, sy, y, thrs[j]; estimator, q=qf, k, l, h, target_lag, τx, τy, sz, m, τz, base=bf,
-        )
+        if ne_ex == 0
+            tes[j] = NaN; hrs[j] = NaN
+        elseif estimator === :arimoto
+            tes[j], hrs[j], _, _ = _arimoto_te_from_cols(yf_thrs[j], yp_ex, xp_ex, zp_ex, nothing, qf, bf)
+        else
+            cond_cols = isempty(zp_ex) ? yp_ex : vcat(yp_ex, zp_ex)
+            h_yf_c = _joint_entropy_cols(vcat([yf_thrs[j]], cond_cols), qf, bf)
+            h_c = _joint_entropy_cols(cond_cols, qf, bf)
+            h_yf_c_xp = _joint_entropy_cols(vcat([yf_thrs[j]], cond_cols, xp_ex), qf, bf)
+            h_c_xp = _joint_entropy_cols(vcat(cond_cols, xp_ex), qf, bf)
+            hrs[j] = h_yf_c - h_c
+            tes[j] = hrs[j] - (h_yf_c_xp - h_c_xp)
+        end
     end
 
-    null_mat = Matrix{Float64}(undef, nboot, nt)
-    tot_null = Vector{Float64}(undef, nboot)
+    null_mat = fill(NaN, nboot, nt)
+    tot_null = fill(NaN, nboot)
     if nboot > 0
         if surr isa ConditionalShuffle
-            # Generate shared within-stratum permutations of aligned xpast indices
-            _, ypast0, xpast0, zpast0 = _build_te_columns(sx, sy; k, l, h, target_lag, τx, τy, sz, m, τz)
-            # Re-align each threshold using its own valid_t? Simpler & exact: draw shared sx_b?
-            # For ConditionalShuffle, permute aligned xpast on common valid_t of (y_raw finite, sy_hist, sx, sz)
-            # Build shared strata on the common valid indices
-            yfut_tot, ypast_c, xpast_c, zpast_c = _build_te_columns(sx, sy; k, l, h, target_lag, τx, τy, sz, m, τz)
-            # Use _build_te_columns_with_t for exact alignment of y_raw[t + h]
-            yfut_t, yp_t, xp_t, zp_t, vt = _build_te_columns_with_t(sx, sy; k, l, h, target_lag, τx, τy, sz, m, τz)
-            cond_cols = isempty(zp_t) ? yp_t : vcat(yp_t, zp_t)
-            nc_c = length(cond_cols); ne_c = length(yfut_t)
-            strata_dict = Dict{Vector{Int}, Vector{Int}}()
-            kbuf = Vector{Int}(undef, nc_c)
-            for i in 1:ne_c
-                for c in 1:nc_c; kbuf[c] = cond_cols[c][i]; end
-                grp = get(strata_dict, kbuf, nothing)
-                if grp === nothing; strata_dict[copy(kbuf)] = Int[i]; else; push!(grp, i); end
-            end
-            strata = collect(values(strata_dict))
-            yf_thrs = [[Float64(y[vt[i] + h]) >= thrs[j] ? 2 : 1 for i in 1:ne_c] for j in 1:nt]
-            xperm = [Vector{Int}(undef, ne_c) for _ in 1:l]
-            pidx = collect(1:ne_c)
-            for b in 1:nboot
-                for grp in strata
-                    ng = length(grp)
-                    if ng == 1
-                        pidx[grp[1]] = grp[1]
+            if ne_ex >= 2
+                cond_cols = isempty(zp_ex) ? yp_ex : vcat(yp_ex, zp_ex)
+                nc_c = length(cond_cols)
+                strata_dict = Dict{Vector{Int}, Vector{Int}}()
+                kbuf = Vector{Int}(undef, nc_c)
+                for i in 1:ne_ex
+                    for c in 1:nc_c; kbuf[c] = cond_cols[c][i]; end
+                    grp = get(strata_dict, kbuf, nothing)
+                    if grp === nothing; strata_dict[copy(kbuf)] = Int[i]; else; push!(grp, i); end
+                end
+                strata = collect(values(strata_dict))
+                xperm = [Vector{Int}(undef, ne_ex) for _ in 1:l]
+                pidx = collect(1:ne_ex)
+
+                yfut_t, yp_t, xp_t, zp_t, vt_tot = _build_te_columns_with_t(
+                    sx, sy; k, l, h, target_lag, τx, τy, sz, m, τz,
+                )
+                same_mask = (vt_tot == vt_ex)
+
+                for b in 1:nboot
+                    for grp in strata
+                        ng = length(grp)
+                        if ng == 1
+                            pidx[grp[1]] = grp[1]
+                        else
+                            @inbounds for i in 1:ng; pidx[grp[i]] = grp[i]; end
+                            @inbounds for i in ng:-1:2
+                                r = rand(rng, 1:i)
+                                a, c = grp[i], grp[r]
+                                pidx[a], pidx[c] = pidx[c], pidx[a]
+                            end
+                        end
+                    end
+                    @inbounds for c in 1:l, i in 1:ne_ex
+                        xperm[c][i] = xp_ex[c][pidx[i]]
+                    end
+                    if estimator === :arimoto
+                        if same_mask
+                            tot_null[b], _, _, _ = _arimoto_te_from_cols(yfut_t, yp_ex, xperm, zp_ex, nothing, qf, bf)
+                        end
+                        for j in 1:nt
+                            null_mat[b, j], _, _, _ = _arimoto_te_from_cols(yf_thrs[j], yp_ex, xperm, zp_ex, nothing, qf, bf)
+                        end
                     else
-                        for i in 1:ng; pidx[grp[i]] = grp[i]; end
-                        for i in ng:-1:2
-                            r = rand(rng, 1:i)
-                            a, c = grp[i], grp[r]
-                            pidx[a], pidx[c] = pidx[c], pidx[a]
+                        hc = _joint_entropy_cols(cond_cols, qf, bf)
+                        hcx = _joint_entropy_cols(vcat(cond_cols, xperm), qf, bf)
+                        if same_mask
+                            tot_null[b] = (_joint_entropy_cols(vcat([yfut_t], cond_cols), qf, bf) - hc) -
+                                          (_joint_entropy_cols(vcat([yfut_t], cond_cols, xperm), qf, bf) - hcx)
+                        end
+                        for j in 1:nt
+                            null_mat[b, j] = (_joint_entropy_cols(vcat([yf_thrs[j]], cond_cols), qf, bf) - hc) -
+                                             (_joint_entropy_cols(vcat([yf_thrs[j]], cond_cols, xperm), qf, bf) - hcx)
                         end
                     end
                 end
-                for c in 1:l, i in 1:ne_c
-                    xperm[c][i] = xp_t[c][pidx[i]]
-                end
-                if estimator === :arimoto
-                    tot_null[b], _, _, _ = _arimoto_te_from_cols(yfut_t, yp_t, xperm, zp_t, nothing, qf, bf)
-                    for j in 1:nt
-                        null_mat[b, j], _, _, _ = _arimoto_te_from_cols(yf_thrs[j], yp_t, xperm, zp_t, nothing, qf, bf)
-                    end
-                else
-                    hc = _joint_entropy_cols(cond_cols, qf, bf)
-                    hcx = _joint_entropy_cols(vcat(cond_cols, xperm), qf, bf)
-                    tot_null[b] = (_joint_entropy_cols(vcat([yfut_t], cond_cols), qf, bf) - hc) -
-                                  (_joint_entropy_cols(vcat([yfut_t], cond_cols, xperm), qf, bf) - hcx)
-                    for j in 1:nt
-                        null_mat[b, j] = (_joint_entropy_cols(vcat([yf_thrs[j]], cond_cols), qf, bf) - hc) -
-                                         (_joint_entropy_cols(vcat([yf_thrs[j]], cond_cols, xperm), qf, bf) - hcx)
-                    end
+                if !same_mask && length(yfut_t) >= 2
+                    tot_null = estimator === :arimoto ?
+                        _run_arimoto_conditional_shuffle(yfut_t, yp_t, xp_t, zp_t, nboot, rng, qf, bf) :
+                        _run_conditional_shuffle(yfut_t, yp_t, xp_t, zp_t, nboot, rng, qf, bf)
                 end
             end
         else
@@ -1169,12 +1325,17 @@ function mid_pit(
     support::AbstractVector{<:Real},
     targets::AbstractVector{<:Real},
 )
+    Base.require_one_based_indexing(pmf, support, targets)
     n, K = size(pmf)
     length(support) == K || throw(DimensionMismatch("length(support) must match ncol(pmf)."))
     length(targets) == n || throw(DimensionMismatch("length(targets) must match nrow(pmf)."))
     out = Vector{Float64}(undef, n)
     @inbounds for i in 1:n
         yi = Float64(targets[i])
+        if !isfinite(yi)
+            out[i] = NaN
+            continue
+        end
         lt = 0.0
         eq = 0.0
         for j in 1:K
@@ -1195,25 +1356,33 @@ end
     hac_wald_stat(P::AbstractMatrix{<:Real}; lag::Int=0) -> NamedTuple{(:statistic, :df)}
 
 Compute the Newey–West (Bartlett) HAC Wald statistic on mean-zero product-score matrix `P`
-(`n × d`), matching `arte:::wald_statistic` to ~1–4 ULP: each column is standardized by its
-sample SD, Bartlett lag covariance is accumulated up to `lag`, and directions with
-eigenvalue `> 1e-10 * max(eig)` are inverted.
+(`n × d`), matching `arte:::wald_statistic` on non-degenerate inputs: each column is
+standardized by its sample SD, Bartlett lag covariance is accumulated up to `lag`, and
+directions with eigenvalue `> 1e-10 * max(eig)` are inverted. If any column is strictly
+constant and nonzero (`std == 0` with `|mean| > 1e-12`, e.g., exact deterministic coupling),
+returns `(statistic = Inf, df = n_const_nonzero)`.
 """
 function hac_wald_stat(P::AbstractMatrix{<:Real}; lag::Int=0)
+    Base.require_one_based_indexing(P)
     n, d = size(P)
     (n >= 2 && d >= 1) || throw(ArgumentError("P must have at least 2 rows and 1 column."))
     lag >= 0 || throw(ArgumentError("lag must be >= 0."))
 
     Ps = Matrix{Float64}(undef, n, d)
+    n_const_nz = 0
     @inbounds for j in 1:d
         col = Float64[Float64(P[i, j]) for i in 1:n]
         all(isfinite, col) || throw(ArgumentError("P must contain only finite values."))
         sc = std(col)
+        if sc == 0.0 && abs(col[1]) > 1e-12
+            n_const_nz += 1
+        end
         inv_s = sc > 0.0 ? 1.0 / sc : 1.0
         for i in 1:n
             Ps[i, j] = col[i] * inv_s
         end
     end
+    n_const_nz > 0 && return (statistic = Inf, df = n_const_nz)
 
     m = vec(mean(Ps; dims=1))
     Pc = Ps .- m'
@@ -1267,26 +1436,149 @@ function Base.show(io::IO, r::DirectionalTEResult)
     )
 end
 
+# O(n log n) exact within-stratum tied midranks, identical to mid_pit(empirical_pmf, supp, yfut_vals)
+function _stratum_mid_pit(
+    yfut_vals::Vector{Float64},
+    stratum_ids::Vector{Int},
+    n_strata::Int,
+)
+    neff = length(yfut_vals)
+    strata_idx = [Int[] for _ in 1:n_strata]
+    @inbounds for i in 1:neff
+        push!(strata_idx[stratum_ids[i]], i)
+    end
+    mp = Vector{Float64}(undef, neff)
+    for idxs in strata_idx
+        ns = length(idxs)
+        ns == 0 && continue
+        sort!(idxs; by = i -> yfut_vals[i])
+        inv_ns = 1.0 / ns
+        a = 1
+        @inbounds while a <= ns
+            va = yfut_vals[idxs[a]]
+            b = a
+            while b < ns && yfut_vals[idxs[b + 1]] == va
+                b += 1
+            end
+            u = ((a - 1) + 0.5 * (b - a + 1)) * inv_ns
+            for r in a:b
+                mp[idxs[r]] = u
+            end
+            a = b + 1
+        end
+    end
+    return mp, strata_idx
+end
+
+# Rank-revealing orthonormal basis Q for columns of C (handles collinear/constant columns cleanly)
+function _orthonormal_basis(C::Matrix{Float64})
+    nr, nc = size(C)
+    (nr == 0 || nc == 0) && return zeros(Float64, nr, 0)
+    F = qr(C, ColumnNorm())
+    R = F.R
+    diag_max = maximum(abs(R[j, j]) for j in 1:min(nr, nc))
+    diag_max <= 1e-14 && return zeros(Float64, nr, 0)
+    tol = max(nr, nc) * eps(Float64) * diag_max * 100.0
+    rk = count(j -> abs(R[j, j]) > tol, 1:min(nr, nc))
+    rk == 0 && return zeros(Float64, nr, 0)
+    return Matrix(F.Q)[:, 1:rk]
+end
+
+# Project vector v orthogonal to within-stratum covariates (or pure stratum mean when !residualize)
+function _residualize_within_strata(
+    v::Vector{Float64},
+    strata_idx::Vector{Vector{Int}},
+    Q_strata::Union{Nothing, Vector{Matrix{Float64}}},
+)
+    out = copy(v)
+    if Q_strata === nothing
+        @inbounds for idxs in strata_idx
+            ns = length(idxs)
+            ns == 0 && continue
+            s = 0.0
+            for i in idxs; s += v[i]; end
+            m = s / ns
+            for i in idxs; out[i] = v[i] - m; end
+        end
+    else
+        for (s, idxs) in enumerate(strata_idx)
+            ns = length(idxs)
+            ns == 0 && continue
+            Qs = Q_strata[s]
+            vs = Float64[v[i] for i in idxs]
+            if size(Qs, 2) > 0
+                vs .-= Qs * (Qs' * vs)
+            else
+                vs .-= mean(vs)
+            end
+            @inbounds for (r, i) in enumerate(idxs)
+                out[i] = vs[r]
+            end
+        end
+    end
+    return out
+end
+
 function _directional_eval(
     x_raw::Vector{Float64},
     valid_t::Vector{Int},
-    midpit_resid::Vector{Float64},
+    mp_resid::Vector{Float64},
     stratum_ids::Vector{Int},
+    strata_idx::Vector{Vector{Int}},
     n_strata::Int,
+    C_full::Union{Nothing, Matrix{Float64}},
+    Q_strata::Union{Nothing, Vector{Matrix{Float64}}},
     l::Int,
     τx::Int,
     lag::Int,
 )
-    # Filter rows where all lagged x_raw values are finite (needed when surrogates shift NaNs)
+    neff = length(valid_t)
+    # Check whether all lagged x_raw values are finite on valid_t (common fast path!)
+    all_fin = true
+    @inbounds for i in 1:neff
+        ti = valid_t[i]
+        for j in 1:l
+            if !isfinite(x_raw[ti - (j - 1) * τx])
+                all_fin = false
+                break
+            end
+        end
+        all_fin || break
+    end
+
+    if all_fin
+        neff < 6 && return (wald = NaN, df = 0, dir = NaN)
+        P = Matrix{Float64}(undef, neff, l)
+        xbuf = Vector{Float64}(undef, neff)
+        dir_lag0 = 0.0
+        for j in 1:l
+            @inbounds for i in 1:neff
+                xbuf[i] = x_raw[valid_t[i] - (j - 1) * τx]
+            end
+            xr = _residualize_within_strata(xbuf, strata_idx, Q_strata)
+            @inbounds for i in 1:neff
+                P[i, j] = mp_resid[i] * xr[i]
+            end
+            if j == 1
+                col = @view P[:, 1]
+                m1 = mean(col)
+                sc = std(col)
+                dir_lag0 = sc > 0.0 ? m1 / sc : (abs(m1) > 1e-12 ? m1 : 0.0)
+            end
+        end
+        w = hac_wald_stat(P; lag=lag)
+        return (wald = w.statistic, df = w.df, dir = dir_lag0)
+    end
+
+    # Fallback when shifted surrogate contains NaNs on valid_t
     keep = Int[]
-    sizehint!(keep, length(valid_t))
-    @inbounds for i in eachindex(valid_t)
+    sizehint!(keep, neff)
+    @inbounds for i in 1:neff
         ti = valid_t[i]
         ok = true
         for j in 1:l
             if !isfinite(x_raw[ti - (j - 1) * τx])
-                ok = false
-                break
+                ok = false; break
             end
         end
         ok && push!(keep, i)
@@ -1294,29 +1586,46 @@ function _directional_eval(
     nk = length(keep)
     nk < 6 && return (wald = NaN, df = 0, dir = NaN)
 
+    sub_strata = [Int[] for _ in 1:n_strata]
+    for (r, i) in enumerate(keep)
+        push!(sub_strata[stratum_ids[i]], r)
+    end
+    Q_sub = if C_full === nothing
+        nothing
+    else
+        p_cov = size(C_full, 2)
+        [begin
+            ns = length(idxs)
+            if ns > p_cov + 2
+                Cs = Matrix{Float64}(undef, ns, p_cov)
+                for (a, r) in enumerate(idxs), c in 1:p_cov
+                    Cs[a, c] = C_full[keep[r], c]
+                end
+                _orthonormal_basis(Cs)
+            else
+                zeros(Float64, ns, 0)
+            end
+        end for idxs in sub_strata]
+    end
+    mp_sub = Float64[mp_resid[i] for i in keep]
+    mp_sub_orth = _residualize_within_strata(mp_sub, sub_strata, Q_sub)
+
     P = Matrix{Float64}(undef, nk, l)
-    x_sum = zeros(Float64, n_strata)
-    x_cnt = zeros(Int, n_strata)
+    xbuf = Vector{Float64}(undef, nk)
     dir_lag0 = 0.0
     for j in 1:l
-        fill!(x_sum, 0.0); fill!(x_cnt, 0)
-        @inbounds for r in 1:nk
-            i = keep[r]
-            xv = x_raw[valid_t[i] - (j - 1) * τx]
-            sid = stratum_ids[i]
-            x_sum[sid] += xv
-            x_cnt[sid] += 1
+        @inbounds for (r, i) in enumerate(keep)
+            xbuf[r] = x_raw[valid_t[i] - (j - 1) * τx]
         end
+        xr = _residualize_within_strata(xbuf, sub_strata, Q_sub)
         @inbounds for r in 1:nk
-            i = keep[r]
-            sid = stratum_ids[i]
-            xr = x_raw[valid_t[i] - (j - 1) * τx] - x_sum[sid] / x_cnt[sid]
-            P[r, j] = midpit_resid[i] * xr
+            P[r, j] = mp_sub_orth[r] * xr[r]
         end
         if j == 1
             col = @view P[:, 1]
+            m1 = mean(col)
             sc = std(col)
-            dir_lag0 = sc > 0.0 ? mean(col) / sc : 0.0
+            dir_lag0 = sc > 0.0 ? m1 / sc : (abs(m1) > 1e-12 ? m1 : 0.0)
         end
     end
     w = hac_wald_stat(P; lag=lag)
@@ -1326,6 +1635,7 @@ end
 """
     directional_te(x, y; z=nothing, h=1, k=1, l=1, m=1, target_lag=0,
                    τx=1, τy=1, τz=1, encoder_y=QuantileBins(3), encoder_z=encoder_y,
+                   residualize_y=!(encoder_y isa PreEncoded),
                    surrogate=CircularShift(14), nboot=199, hac_lag=nothing,
                    rng=Random.default_rng()) -> DirectionalTEResult
 
@@ -1333,9 +1643,17 @@ Mid-PIT directional sign companion (ported from `arte::arte_directional`, CLAIM-
 answers whether higher values of `x` push future `y_{t+h}` **upward (`sign = +1`)** or
 **downward (`sign = -1`)** relative to `P(Y_{t+h} | Y_past[, Z_past])`.
 
-Uses the centered mid-PIT residual `u_i - 1/2` paired with reduced-history-residualized
-source lags `X_{t - (j-1)*τx}`, aggregated via a Newey–West HAC Wald statistic with default
-lag `floor(4 * (n / 100)^(2/9)) + h - 1` and surrogate calibration.
+Uses `O(n log n)` exact within-stratum tied midranks for the centered mid-PIT residual
+`u_i - 1/2`, paired with reduced-history-residualized source lags `X_{t - (j-1)*τx}`, and
+aggregated via a Newey–West HAC Wald statistic with default lag
+`floor(4 * (n / 100)^(2/9)) + h - 1` and surrogate calibration.
+
+When `residualize_y = true` (default for continuous/binned `encoder_y`), both the centered
+mid-PIT residual and lagged `X` are additionally projected orthogonal to continuous
+`[1, Y_past(, Z_past)]` within each stratum via rank-revealing QR so coarse quantile binning
+cannot leak within-bin target autocorrelation into spurious reverse/contemporaneous direction.
+Set `residualize_y = false` for exact discrete/bin-only stratum conditioning (default under
+`encoder_y = PreEncoded()`).
 """
 function directional_te(
     x::AbstractVector{<:Real},
@@ -1351,15 +1669,38 @@ function directional_te(
     τz::Int=1,
     encoder_y::AbstractEncoder=QuantileBins(3),
     encoder_z::AbstractEncoder=encoder_y,
+    residualize_y::Bool=!(encoder_y isa PreEncoded),
     surrogate::AbstractSurrogate=CircularShift(14),
     nboot::Int=199,
     hac_lag::Union{Nothing, Int}=nothing,
     rng::AbstractRNG=Random.default_rng(),
 )
+    Base.require_one_based_indexing(x, y)
     n = length(y)
     length(x) == n || throw(DimensionMismatch("x and y must have equal length."))
+    if z !== nothing
+        Base.require_one_based_indexing(z)
+        length(z) == n || throw(DimensionMismatch("z must have equal length to x and y."))
+    end
+    h >= 1 || throw(ArgumentError("h must be >= 1 (got $h)."))
+    k >= 1 || throw(ArgumentError("k must be >= 1 (got $k)."))
+    l >= 1 || throw(ArgumentError("l must be >= 1 (got $l)."))
+    target_lag >= 0 || throw(ArgumentError("target_lag must be >= 0 (got $target_lag)."))
+    τx >= 1 || throw(ArgumentError("τx must be >= 1 (got $τx)."))
+    τy >= 1 || throw(ArgumentError("τy must be >= 1 (got $τy)."))
+    if z !== nothing
+        m >= 1 || throw(ArgumentError("m must be >= 1 (got $m)."))
+        τz >= 1 || throw(ArgumentError("τz must be >= 1 (got $τz)."))
+    end
+    nboot >= 0 || throw(ArgumentError("nboot must be >= 0 (got $nboot)."))
+    (hac_lag === nothing || hac_lag >= 0) || throw(ArgumentError("hac_lag must be >= 0 (got $hac_lag)."))
+    if nboot > 0 && surrogate isa MarkovBlockBootstrap
+        throw(ArgumentError("MarkovBlockBootstrap requires discrete integer series and is not supported in directional_te."))
+    end
+
     xf = Float64.(x)
     yf = Float64.(y)
+    zf = z === nothing ? nothing : Float64.(z)
     sy = encode(encoder_y, y)
     sz = z === nothing ? nothing : encode(encoder_z, z)
 
@@ -1374,7 +1715,10 @@ function directional_te(
         ok = isfinite(yf[t + h]) && sy[t + h] > 0
         if ok
             for j in 0:(k - 1)
-                if sy[t - target_lag - j * τy] <= 0; ok = false; break; end
+                idx_y = t - target_lag - j * τy
+                if sy[idx_y] <= 0 || (residualize_y && !isfinite(yf[idx_y]))
+                    ok = false; break
+                end
             end
         end
         if ok
@@ -1384,7 +1728,10 @@ function directional_te(
         end
         if ok && sz !== nothing
             for j in 0:(m - 1)
-                if sz[t - j * τz] <= 0; ok = false; break; end
+                idx_z = t - j * τz
+                if sz[idx_z] <= 0 || (residualize_y && !isfinite(zf[idx_z]))
+                    ok = false; break
+                end
             end
         end
         ok && push!(valid_t, t)
@@ -1411,32 +1758,46 @@ function directional_te(
     end
     n_strata = length(stratum_map)
 
-    # Empirical reduced conditional PMF over observed future target values (rank/unique support)
+    # Exact O(n log n) within-stratum tied midranks (identical to empirical PMF mid_pit)
     yfut_vals = Float64[yf[t + h] for t in valid_t]
-    supp = sort!(unique(yfut_vals))
-    Ksupp = length(supp)
-    smap = Dict{Float64, Int}(v => idx for (idx, v) in enumerate(supp))
-    counts = zeros(Float64, n_strata, Ksupp)
-    stot = zeros(Float64, n_strata)
-    @inbounds for i in 1:neff
-        sid = stratum_ids[i]
-        counts[sid, smap[yfut_vals[i]]] += 1.0
-        stot[sid] += 1.0
-    end
-    pmf_rows = Matrix{Float64}(undef, neff, Ksupp)
-    @inbounds for i in 1:neff
-        sid = stratum_ids[i]
-        inv_s = 1.0 / stot[sid]
-        for c in 1:Ksupp
-            pmf_rows[i, c] = counts[sid, c] * inv_s
-        end
-    end
+    mp, strata_idx = _stratum_mid_pit(yfut_vals, stratum_ids, n_strata)
+    mp_resid_raw = mp .- 0.5
 
-    mp = mid_pit(pmf_rows, supp, yfut_vals)
-    mp_resid = mp .- 0.5
+    # Optional within-stratum continuous residualization against [1, Y_past(, Z_past)]
+    C_full = nothing
+    Q_strata = nothing
+    if residualize_y
+        p_cov = 1 + k + (zf === nothing ? 0 : m)
+        C_mat = ones(Float64, neff, p_cov)
+        @inbounds for (i, t) in enumerate(valid_t)
+            for j in 1:k
+                C_mat[i, 1 + j] = yf[t - target_lag - (j - 1) * τy]
+            end
+            if zf !== nothing
+                for j in 1:m
+                    C_mat[i, 1 + k + j] = zf[t - (j - 1) * τz]
+                end
+            end
+        end
+        C_full = C_mat
+        Q_strata = [begin
+            ns = length(idxs)
+            if ns > p_cov + 2
+                Cs = Matrix{Float64}(undef, ns, p_cov)
+                @inbounds for (a, i) in enumerate(idxs), c in 1:p_cov
+                    Cs[a, c] = C_mat[i, c]
+                end
+                _orthonormal_basis(Cs)
+            else
+                zeros(Float64, ns, 0)
+            end
+        end for idxs in strata_idx]
+    end
+    mp_resid = _residualize_within_strata(mp_resid_raw, strata_idx, Q_strata)
+
     lag_use = hac_lag === nothing ? floor(Int, 4.0 * (neff / 100.0)^(2.0 / 9.0)) + h - 1 : hac_lag
 
-    obs = _directional_eval(xf, valid_t, mp_resid, stratum_ids, n_strata, l, τx, lag_use)
+    obs = _directional_eval(xf, valid_t, mp_resid, stratum_ids, strata_idx, n_strata, C_full, Q_strata, l, τx, lag_use)
     sgn = obs.dir > 1e-12 ? 1 : (obs.dir < -1e-12 ? -1 : 0)
 
     null_walds = Float64[]
@@ -1445,16 +1806,17 @@ function directional_te(
         amodel = surrogate isa SeasonalAnomalyShift ? _fit_seasonal_anomaly(xf, surrogate.period, surrogate.min_shift) : nothing
         pspec  = surrogate isa PhaseRandomize ? _fit_phase_spectrum(xf) : nothing
         if surrogate isa ConditionalShuffle
-            # Stratify-permute aligned x values within reduced strata
-            strata_idx = [Int[] for _ in 1:n_strata]
-            for i in 1:neff; push!(strata_idx[stratum_ids[i]], i); end
-            Xmat = [xf[valid_t[i] - (j - 1) * τx] for i in 1:neff, j in 1:l]
-            x_means = zeros(Float64, n_strata, l)
-            for s in 1:n_strata, j in 1:l
-                idxs = strata_idx[s]
-                x_means[s, j] = mean(Xmat[i, j] for i in idxs)
+            # Stratify-permute aligned residualized X columns within reduced strata
+            Xorth = Matrix{Float64}(undef, neff, l)
+            xbuf = Vector{Float64}(undef, neff)
+            for j in 1:l
+                @inbounds for i in 1:neff
+                    xbuf[i] = xf[valid_t[i] - (j - 1) * τx]
+                end
+                Xorth[:, j] .= _residualize_within_strata(xbuf, strata_idx, Q_strata)
             end
             Pbuf = Matrix{Float64}(undef, neff, l)
+            xperm_col = Vector{Float64}(undef, neff)
             pidx = collect(1:neff)
             for b in 1:nboot
                 for grp in strata_idx
@@ -1462,16 +1824,22 @@ function directional_te(
                     if ng == 1
                         pidx[grp[1]] = grp[1]
                     else
-                        for i in 1:ng; pidx[grp[i]] = grp[i]; end
-                        for i in ng:-1:2
+                        @inbounds for i in 1:ng; pidx[grp[i]] = grp[i]; end
+                        @inbounds for i in ng:-1:2
                             r = rand(rng, 1:i)
                             a, c = grp[i], grp[r]
                             pidx[a], pidx[c] = pidx[c], pidx[a]
                         end
                     end
                 end
-                for i in 1:neff, j in 1:l
-                    Pbuf[i, j] = mp_resid[i] * (Xmat[pidx[i], j] - x_means[stratum_ids[i], j])
+                for j in 1:l
+                    @inbounds for i in 1:neff
+                        xperm_col[i] = Xorth[pidx[i], j]
+                    end
+                    xr_b = Q_strata === nothing ? xperm_col : _residualize_within_strata(xperm_col, strata_idx, Q_strata)
+                    @inbounds for i in 1:neff
+                        Pbuf[i, j] = mp_resid[i] * xr_b[i]
+                    end
                 end
                 null_walds[b] = hac_wald_stat(Pbuf; lag=lag_use).statistic
             end
@@ -1484,14 +1852,26 @@ function directional_te(
                 else
                     Float64.(generate_surrogate(surrogate, xf, rng))
                 end
-                null_walds[b] = _directional_eval(xb, valid_t, mp_resid, stratum_ids, n_strata, l, τx, lag_use).wald
+                null_walds[b] = _directional_eval(
+                    xb, valid_t, mp_resid, stratum_ids, strata_idx, n_strata, C_full, Q_strata, l, τx, lag_use,
+                ).wald
             end
         end
     end
 
-    st = _summarize_surrogates(obs.wald, null_walds)
+    if isinf(obs.wald) && obs.wald > 0.0
+        non_nan = Float64[v for v in null_walds if !isnan(v)]
+        nv = length(non_nan)
+        fin_null = Float64[v for v in non_nan if isfinite(v)]
+        pval = nv > 0 ? (1 + count(==(Inf), non_nan)) / (nv + 1) : NaN
+        smean = isempty(fin_null) ? NaN : mean(fin_null)
+    else
+        st = _summarize_surrogates(obs.wald, null_walds)
+        pval = st.pval
+        smean = st.smean
+    end
     return DirectionalTEResult(
-        obs.dir, sgn, obs.wald, obs.df, st.pval, st.smean, mean(mp), lag_use, h, neff, nboot,
+        obs.dir, sgn, obs.wald, obs.df, pval, smean, mean(mp), lag_use, h, neff, nboot,
     )
 end
 

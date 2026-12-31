@@ -63,7 +63,10 @@ using RenyiTransferEntropy
         gx = rank_normal_scores(x); gy = rank_normal_scores(y); gz = rank_normal_scores(z)
         g_raw = gcopula_conditional_te(x, y; h = 1, base = 2.0, nboot = 0, regularization = 1e-6).te
         g_wt  = weighted_gcopula_te(gx, gy, nothing, ones(Float64, T); h = 1, base = 2.0, regularization = 1e-6)
-        @test isapprox(g_raw, g_wt; atol = 1e-6, rtol = 1e-4) # _raw_gcopula_te regularizes via regression vs det
+        @test abs(g_raw - g_wt) <= 1e-13
+        gc_raw_z = gcopula_conditional_te(x, y, z; h = 1, base = 2.0, nboot = 0, regularization = 1e-6).te
+        gc_wt_z  = weighted_gcopula_te(gx, gy, gz, ones(Float64, T); h = 1, base = 2.0, regularization = 1e-6)
+        @test abs(gc_raw_z - gc_wt_z) <= 1e-13
 
         @test_throws DimensionMismatch weighted_renyi_te(sx, sy, ones(Float64, 5))
         @test_throws ArgumentError SeasonBlockBootstrap(1)
@@ -185,11 +188,113 @@ using RenyiTransferEntropy
                                    n_draws = 100, bidirectional = false, rng = MersenneTwister(402))
         @test isfinite(b_q05.te_mean) && b_q05.ci_low < b_q05.ci_high
 
-        # Independent noise yields no evidence for coupling (nested BCT BF ≈ 1 => log_bf10 near 0, PIP << 0.95)
+        # Independent noise yields negative disjoint log_bf10 -> low PIP (P0-2!)
         b_null = bct_te_uncertainty(sz_null, sy; q = 1.0, h = 1, max_lag = 2, encoder = PreEncoded(),
                                     n_draws = 100, bidirectional = false, rng = MersenneTwister(403))
-        @test b_null.log_bf10 < 1.0
-        @test b_null.pip < 0.75
+        @test b_null.log_bf10 < -1.0
+        @test b_null.pip < 0.30
         @test b_null.te_mean < 0.05
+    end
+
+    @testset "v0.6.0 Phase 1 + Phase 2 UQ & BCT Regression Guards" begin
+        # 1. P0-2: BCT disjoint X-inclusion BF/PIP -> 0 on BOTH i.i.d. and Markov-1 nulls!
+        rng = MersenneTwister(777)
+        s_iid_x = rand(rng, 1:3, 400)
+        s_iid_y = rand(rng, 1:3, 400)
+        b_iid = bct_te_uncertainty(s_iid_x, s_iid_y; q = 1.0, max_lag = 2, encoder = PreEncoded(),
+                                   n_draws = 100, bidirectional = false, rng = MersenneTwister(778))
+        @test b_iid.log_bf10 < -2.0
+        @test b_iid.pip < 0.15
+
+        s_m1_y = Vector{Int}(undef, 400); s_m1_y[1] = 1
+        for t in 2:400
+            s_m1_y[t] = rand(rng) < 0.7 ? s_m1_y[t - 1] : rand(rng, 1:3)
+        end
+        b_m1 = bct_te_uncertainty(s_iid_x, s_m1_y; q = 1.0, max_lag = 2, encoder = PreEncoded(),
+                                  n_draws = 100, bidirectional = false, rng = MersenneTwister(779))
+        @test b_m1.log_bf10 < -2.0
+        @test b_m1.pip < 0.15
+
+        # 2. P0-3: BCT at q != 1 uses leaf-invariant Arimoto entropy & no near-Shannon cancellation
+        s_same = rand(MersenneTwister(780), 1:3, 300)
+        b_near1 = bct_te_uncertainty(s_same, s_same; q = 1.0 + 2e-10, max_lag = 2, encoder = PreEncoded(),
+                                     n_draws = 80, bidirectional = false, rng = MersenneTwister(781))
+        @test b_near1.p_nonzero == 0.0
+        @test b_near1.te_mean == 0.0
+
+        # Arimoto BCT is strictly non-negative for q = 2.0 even under partial pruning
+        b_q2 = bct_te_uncertainty(s_iid_x, s_m1_y; q = 2.0, max_lag = 2, encoder = PreEncoded(),
+                                  n_draws = 80, bidirectional = false, rng = MersenneTwister(782))
+        @test all(>=(0.0), b_q2.draws)
+
+        # 3. BCT edge cases: beta < 0.5 empty-subtree MAP leaves, tiny alpha, large A = 55
+        m_b01 = fit_bct(ones(Int, 10); depth = 2, beta = 0.1, alphabet_size = 2)
+        @test m_b01.map_depth == 2 && m_b01.map_n_leaves == 4
+        m_tiny_a = fit_bct([1, 2, 1, 2, 1, 2, 1, 2]; depth = 1, alpha = 1e-20)
+        @test isfinite(m_tiny_a.log_marginal_likelihood)
+        m_a55 = fit_bct(collect(1:55); depth = 1, alphabet_size = 55)
+        @test isfinite(m_a55.log_marginal_likelihood) && 0.0 < m_a55.beta < 1.0
+
+        # 4. P0-9: Reject < 2 informative blocks instead of silent 0-width CI
+        x40 = randn(MersenneTwister(801), 40)
+        y40 = randn(MersenneTwister(802), 40)
+        @test_throws ArgumentError te_uncertainty(x40, y40; method = BlockBayesianBootstrap(52), n_draws = 20)
+        @test_throws ArgumentError gcopula_te_uncertainty(x40, y40; method = BlockBayesianBootstrap(52), n_draws = 20)
+        @test_throws ArgumentError pairwise_te_uncertainty(hcat(x40, y40); method = BlockBayesianBootstrap(52), n_draws = 20)
+        # Missing tail leaving valid transitions in only 1 block also throws
+        x100 = randn(MersenneTwister(803), 100); y100 = randn(MersenneTwister(804), 100)
+        y100[40:end] .= NaN
+        @test_throws ArgumentError te_uncertainty(x100, y100; method = BlockBayesianBootstrap(50), n_draws = 20)
+        @test_throws ArgumentError gcopula_te_uncertainty(x100, y100; method = BlockBayesianBootstrap(50), n_draws = 20)
+
+        # 5. P0-9: uncertainty_screen_predictors never returns target_idx when all scores are -Inf
+        Y_nan = fill(NaN, 120, 4)
+        sc_nan = uncertainty_screen_predictors(Y_nan, 2; mode = :pip, top_k = 3, method = BlockBayesianBootstrap(30))
+        @test isempty(sc_nan.indices)
+        @test !(2 in sc_nan.indices)
+        @test_throws ArgumentError uncertainty_screen_predictors(randn(120, 4), 2; top_k = 0, method = BlockBayesianBootstrap(30))
+
+        # 6. Numerical stability: extreme weights, extreme q, scale-invariant ESS, constant target
+        @test isapprox(weighted_renyi_entropy([1e308, 1e308], 1.0; base = 2.0), 1.0; atol = 1e-12)
+        @test isapprox(weighted_renyi_entropy([1e308, 1e308], 1e308; base = 2.0), 1.0; atol = 1e-12)
+        @test isapprox(renyi_entropy([5, 5], 10, 1e308; base = 2.0), 1.0; atol = 1e-12)
+        ar = zeros(Float64, 300)
+        rng_ar = MersenneTwister(805)
+        for t in 2:300; ar[t] = 0.85 * ar[t - 1] + 0.4 * randn(rng_ar); end
+        @test isapprox(bartlett_ess_ratio(ar), bartlett_ess_ratio(1e-12 .* ar); atol = 1e-12)
+
+        # Constant target in gcopula_te_uncertainty: no SingularException
+        gc_const = gcopula_te_uncertainty(randn(MersenneTwister(806), 120), ones(120);
+                                          method = BlockBayesianBootstrap(30), n_draws = 30, rng = MersenneTwister(807))
+        @test gc_const.te == 0.0 && gc_const.partial_cor == 0.0 && isfinite(gc_const.pip)
+
+        # Degenerate all-equal draws in block_bca_interval -> z0 == 0.0
+        bca_deg = block_bca_interval(0.0, zeros(50), zeros(5))
+        @test bca_deg.low == 0.0 && bca_deg.high == 0.0 && bca_deg.z0 == 0.0 && bca_deg.acceleration == 0.0
+
+        # 7. te_uncertainty reverse swaps k <-> l when k != l
+        x200 = randn(MersenneTwister(808), 200); y200 = randn(MersenneTwister(809), 200)
+        u_kl = te_uncertainty(x200, y200; k = 2, l = 1, method = BlockBayesianBootstrap(40),
+                              n_draws = 30, bidirectional = true, rng = MersenneTwister(810))
+        u_rev = te_uncertainty(y200, x200; k = 1, l = 2, method = BlockBayesianBootstrap(40),
+                               n_draws = 30, bidirectional = false, rng = MersenneTwister(811))
+        @test abs(u_kl.reverse_te - u_rev.te) <= 1e-14
+
+        # 8. pairwise_te_uncertainty: unbiased top_k_stability on tied/constant matrix & discrete :auto == :pivotal
+        pw_const = pairwise_te_uncertainty(ones(120, 4); mode = :gcopula, top_k = 3,
+                                           method = BlockBayesianBootstrap(30), n_draws = 30, rng = MersenneTwister(812))
+        off_diag = [pw_const.top_k_stability[i, j] for i in 1:4, j in 1:4 if i != j]
+        @test all(v -> isapprox(v, 3.0 / 12.0; atol = 1e-12), off_diag)
+        @test_throws ArgumentError pairwise_te_uncertainty(randn(120, 3); interval = :bogus, method = BlockBayesianBootstrap(30))
+        @test_throws ArgumentError pairwise_te_uncertainty(randn(120, 3); top_k = 0, method = BlockBayesianBootstrap(30))
+
+        # 9. fit_ridge(standardize=false) respects differential predictor weighting (P0-5)
+        Xr = randn(MersenneTwister(813), 100, 2)
+        yr = 0.5 .* Xr[:, 1] .+ 0.5 .* Xr[:, 2] .+ 0.1 .* randn(MersenneTwister(814), 100)
+        Xw = hcat(Xr[:, 1] .* sqrt(1.0), Xr[:, 2] .* sqrt(0.05))
+        m_std   = fit_ridge(Xw, yr; λ = 10.0, standardize = true)
+        m_unstd = fit_ridge(Xw, yr; λ = 10.0, standardize = false)
+        @test abs(predict_ridge(m_std, Xw)[1] - predict_ridge(fit_ridge(Xr, yr; λ = 10.0, standardize = true), Xr)[1]) < 1e-12
+        @test abs(predict_ridge(m_unstd, Xw)[1] - predict_ridge(m_std, Xw)[1]) > 1e-2
     end
 end

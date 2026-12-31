@@ -301,4 +301,100 @@ end
                           nboot = 30, rng = MersenneTwister(21))
         @test isfinite(r_sa.pvalue) && r_sa.n_valid == 30
     end
+
+    @testset "v0.6.0 Phase 1 + Phase 2 Arimoto, Threshold, Directional & Surrogate Regression Guards" begin
+        rng = MersenneTwister(202606)
+        x = randn(rng, 200); y = randn(rng, 200)
+
+        # 1. P0-1: Strict argument & length validation (no unchecked @inbounds OOB reads)
+        @test_throws ArgumentError exceedance_te(x, y, 0.0; k = 0)
+        @test_throws ArgumentError exceedance_te(x, y, 0.0; l = 0)
+        @test_throws ArgumentError exceedance_te(x, y, 0.0; h = 0)
+        @test_throws ArgumentError exceedance_te(x, y, 0.0; target_lag = -1)
+        @test_throws ArgumentError exceedance_te(x, y, 0.0; τx = 0)
+        @test_throws ArgumentError exceedance_te(x, y, 0.0; τy = 0)
+        @test_throws ArgumentError exceedance_te(x, y, NaN)
+        @test_throws DimensionMismatch exceedance_te(x[1:50], y, 0.0)
+        @test_throws ArgumentError threshold_profile(x, y, [0.0]; h = 0)
+        @test_throws DimensionMismatch threshold_profile(x[1:50], y, [0.0])
+        @test_throws ArgumentError directional_te(x, y; h = 0)
+        @test_throws ArgumentError directional_te(x, y; k = 0)
+        @test_throws ArgumentError directional_te(x, y; l = 0)
+        @test_throws ArgumentError directional_te(x, y; target_lag = -1)
+        @test_throws ArgumentError directional_te(x, y; hac_lag = -1)
+        @test_throws ArgumentError directional_te(x, y; surrogate = MarkovBlockBootstrap(1))
+        @test_throws DimensionMismatch directional_te(x, y; z = x[1:50])
+
+        # PreEncoded + continuous surrogate guard on exceedance_te & threshold_profile
+        xi = rand(rng, 1:3, 200); yi = rand(rng, 1:3, 200)
+        @test_throws ArgumentError exceedance_te(xi, yi, 2.0; encoder = PreEncoded(), surrogate = PhaseRandomize())
+        @test_throws ArgumentError threshold_profile(xi, yi, [2.0]; encoder = PreEncoded(), surrogate = SeasonalAnomalyShift(20))
+
+        # 2. P0-4: Reverse/contemporaneous sync null calibration in directional_te (continuous residualization)
+        y_ar = zeros(Float64, 500)
+        for t in 2:500; y_ar[t] = 0.9 * y_ar[t - 1] + randn(rng); end
+        x_sync = y_ar .+ 0.3 .* randn(rng, 500)
+        d_sync = directional_te(x_sync, y_ar; h = 1, nboot = 199, rng = MersenneTwister(901))
+        @test d_sync.pvalue > 0.05
+        @test abs(d_sync.direction) < 0.25
+
+        # 3. P0-7: Exact deterministic coupling X_t = Y_{t+1} yields finite sign = +1, Wald > 0 / Inf, p < 0.05!
+        y_bin = Float64.(rand(MersenneTwister(902), [1, 2], 200))
+        x_det = vcat(y_bin[2:end], y_bin[1])
+        d_det = directional_te(x_det, y_bin; h = 1, encoder_y = PreEncoded(),
+                               surrogate = CircularShift(14), nboot = 99, rng = MersenneTwister(903))
+        @test d_det.sign == 1 && d_det.direction > 0.0
+        @test d_det.wald_stat > 100.0 && d_det.df >= 1
+        @test isfinite(d_det.pvalue) && d_det.pvalue <= 0.05
+        # Strictly balanced binary target -> identically constant positive product column -> Wald = Inf, sign = +1!
+        y_bal = vcat(repeat([1.0, 1.0, 2.0, 2.0], 50), 1.0)
+        x_bal = vcat(y_bal[2:end], y_bal[1])
+        d_bal = directional_te(x_bal, y_bal; h = 1, encoder_y = PreEncoded(),
+                               surrogate = CircularShift(14), nboot = 99, rng = MersenneTwister(903))
+        @test d_bal.sign == 1 && d_bal.direction > 0.0
+        @test isinf(d_bal.wald_stat) && d_bal.df >= 1
+        @test isfinite(d_bal.pvalue) && d_bal.pvalue <= 0.05
+        # Constant-nonzero matrix in hac_wald_stat returns Inf, while constant-zero returns 0.0
+        @test isinf(hac_wald_stat(ones(20, 1)).statistic)
+        @test hac_wald_stat(zeros(20, 1)).statistic == 0.0
+
+        # 4. P0-8: threshold_profile matches exceedance_te identically on 1 threshold with PreEncoded zeros
+        y_zero = Float64.(rand(MersenneTwister(904), [0, 1, 2, 3], 250))
+        x_zero = Float64.(rand(MersenneTwister(905), [1, 2, 3], 250))
+        ex1 = exceedance_te(x_zero, y_zero, 2.0; encoder = PreEncoded(), encoder_y = PreEncoded(),
+                            surrogate = ConditionalShuffle(), nboot = 99, rng = MersenneTwister(906))
+        tp1 = threshold_profile(x_zero, y_zero, [2.0]; encoder = PreEncoded(), encoder_y = PreEncoded(),
+                                surrogate = ConditionalShuffle(), nboot = 99, rng = MersenneTwister(906))
+        @test abs(tp1.te[1] - ex1.te) <= 1e-14
+        @test abs(tp1.p_raw[1] - ex1.pvalue) <= 1e-14
+
+        # 5. P0-6: CircularShift rejects degenerate < 2 admissible shifts; SeasonalAnomalyShift guards
+        @test_throws ArgumentError generate_surrogate(CircularShift(14), collect(1:20), MersenneTwister(1))
+        @test_throws ArgumentError generate_surrogate(CircularShift(10), collect(1:20), MersenneTwister(1))
+        @test length(generate_surrogate(CircularShift(9), collect(1:20), MersenneTwister(1))) == 20
+        @test_throws ArgumentError generate_surrogate(SeasonalAnomalyShift(52), randn(60), MersenneTwister(1))
+        # Constant seasonal stratum keeps zero variance (not inflated by sd = 1.0)
+        x_const = repeat([5.0, 10.0, 15.0, 20.0], 10)
+        xs_c = generate_surrogate(SeasonalAnomalyShift(4; min_shift = 2), x_const, MersenneTwister(1))
+        @test xs_c == x_const
+
+        # 6. Numerical edge cases: extreme q = 1.7e308, mid_pit NaN target, weighted_arimoto_te negative weights
+        pmf_u = [0.5 0.5; 0.25 0.75]
+        h_ext = arimoto_conditional_entropy(pmf_u, 1.7e308; base = 2.0)
+        @test isfinite(h_ext) && isapprox(h_ext, -log2(0.5 * (0.5 + 0.75)); atol = 1e-12)
+        mp_nan = mid_pit([0.5 0.5; 0.5 0.5], [1.0, 2.0], [1.0, NaN])
+        @test mp_nan[1] == 0.25 && isnan(mp_nan[2])
+        @test_throws ArgumentError weighted_arimoto_te(xi, yi, vcat(-1.0, ones(199)); q = 0.5)
+        @test_throws ArgumentError weighted_arimoto_te(xi, yi, ones(200); q = -0.5)
+
+        # 7. mack_chain_ladder unidentified variance propagates NaN (not 0.0 SE!)
+        C_unid = [
+            100.0 200.0 250.0;
+            110.0 220.0   NaN;
+            120.0   NaN   NaN;
+        ]
+        mk_u = mack_chain_ladder(C_unid)
+        @test isnan(mk_u.sigma2[2])
+        @test isnan(mk_u.se[2]) && isnan(mk_u.se[3])
+    end
 end

@@ -262,13 +262,29 @@ function compare_uq_forecast(p; use_hurdle::Bool = false)
         end
         X
     end
-    build_sp_wt(nbrs, wts, ts) = begin
+    build_sp_raw(nbrs, ts) = begin
         X = Matrix{Float64}(undef, length(ts), 2 * length(nbrs))
         for (r, t) in enumerate(ts), (k, nb) in enumerate(nbrs)
-            X[r, 2k - 1] = wts[k] * L_imp[t, nb]
-            X[r, 2k]     = wts[k] * (L_imp[t, nb] - L_imp[t - 2, nb])
+            X[r, 2k - 1] = L_imp[t, nb]
+            X[r, 2k]     = L_imp[t, nb] - L_imp[t - 2, nb]
         end
         X
+    end
+    # Pre-standardize on training slice ONLY, then multiply columns by sqrt(w_k) and call
+    # fit_ridge(...; standardize = false) so ridge applies exact differential penalty λ / w_k!
+    scale_and_weight(Xtr, Xev, wts) = begin
+        n_tr, p_col = size(Xtr)
+        Ztr = Matrix{Float64}(undef, n_tr, p_col)
+        Zev = Matrix{Float64}(undef, size(Xev, 1), p_col)
+        for c in 1:p_col
+            m = mean(@view Xtr[:, c])
+            s = n_tr > 1 ? std(@view Xtr[:, c]) : 1.0
+            s = s > 1e-12 ? s : 1.0
+            sw = sqrt(max(wts[cld(c, 2)], 0.0))
+            Ztr[:, c] .= ((@view Xtr[:, c]) .- m) ./ s .* sw
+            Zev[:, c] .= ((@view Xev[:, c]) .- m) ./ s .* sw
+        end
+        Ztr, Zev
     end
 
     res = Dict{Int, Dict{String, NamedTuple}}()
@@ -278,7 +294,7 @@ function compare_uq_forecast(p; use_hurdle::Bool = false)
         ts_sub = collect(54:(t_va - h)); ts_val = collect((t_va + 1):(t_tr - h))
         ts_tr  = collect(54:(t_tr - h)); ts_te_all = collect((t_tr + 1):(T - h))
 
-        strats = ["AR_Seasonal", "GCop_Top3", "GCop_PIP_Wt", "Renyi05_Top3", "Renyi05_LCB"]
+        strats = ["AR_Seasonal", "GCop_Top3", "GCop_Top6", "GCop_PIP_Wt", "Renyi05_Top3", "Renyi05_LCB"]
         mv = Dict(s => Float64[] for s in strats)
         tv = Dict(s => Float64[] for s in strats)
 
@@ -308,6 +324,7 @@ function compare_uq_forecast(p; use_hurdle::Bool = false)
 
             specs = Dict(
                 "GCop_Top3"    => (sortperm(g_in; rev = true)[1:3], ones(3), sortperm(g_tr; rev = true)[1:3], ones(3)),
+                "GCop_Top6"    => (sortperm(g_in; rev = true)[1:6], ones(6), sortperm(g_tr; rev = true)[1:6], ones(6)),
                 "GCop_PIP_Wt"  => (sc_pip_in.indices, sc_pip_in.weights, sc_pip_tr.indices, sc_pip_tr.weights),
                 "Renyi05_Top3" => (sortperm(r_in; rev = true)[1:3], ones(3), sortperm(r_tr; rev = true)[1:3], ones(3)),
                 "Renyi05_LCB"  => (sc_lcb_in.indices, sc_lcb_in.weights, sc_lcb_tr.indices, sc_lcb_tr.weights),
@@ -319,16 +336,17 @@ function compare_uq_forecast(p; use_hurdle::Bool = false)
             for st in strats[2:end]
                 nb_i, wt_i, nb_f, wt_f = specs[st]
                 yh = copy(yh_ar)
-                if maximum(wt_i) > 0.05
-                    Xs = build_sp_wt(nb_i, wt_i, ts_sub); Xv = build_sp_wt(nb_i, wt_i, ts_val)
+                if !isempty(wt_i) && maximum(wt_i) > 0.05
+                    Xs, Xv = scale_and_weight(build_sp_raw(nb_i, ts_sub), build_sp_raw(nb_i, ts_val), wt_i)
                     bλ = 1e9; bv = mse(rv, zeros(length(rv)))
                     for λ in λ_grid
-                        ev = mse(rv, predict_ridge(fit_ridge(Xs, rs; λ = λ), Xv))
+                        ev = mse(rv, predict_ridge(fit_ridge(Xs, rs; λ = λ, standardize = false), Xv))
                         if ev < bv; bv = ev; bλ = λ; end
                     end
-                    if bλ < 1e8 && maximum(wt_f) > 0.05
-                        mf = fit_ridge(build_sp_wt(nb_f, wt_f, ts_tr), rt; λ = bλ)
-                        yh = yh .+ predict_ridge(mf, build_sp_wt(nb_f, wt_f, ts_te))
+                    if bλ < 1e8 && !isempty(wt_f) && maximum(wt_f) > 0.05
+                        Xt, Xe = scale_and_weight(build_sp_raw(nb_f, ts_tr), build_sp_raw(nb_f, ts_te), wt_f)
+                        mf = fit_ridge(Xt, rt; λ = bλ, standardize = false)
+                        yh = yh .+ predict_ridge(mf, Xe)
                     end
                 end
                 push!(mv[st], mse(ye, yh))
@@ -345,28 +363,38 @@ end
 fc_pol = compare_uq_forecast(p_pol; use_hurdle = true)
 fc_pi  = compare_uq_forecast(p_pi;  use_hurdle = false)
 
-# Figure 5: Hard Top-K vs. Uncertainty-Weighted (PIP & BBB-LCB) Spatial Forecasting
-fig5 = Figure(size = (940, 380))
-st_show = ["GCop_Top3", "GCop_PIP_Wt", "Renyi05_Top3", "Renyi05_LCB"]
-cols_s  = [PAL.muted, PAL.purple, PAL.sky, PAL.teal]
+println("Nested Out-of-Sample Spatial Forecasting (% Δ LogMSE & Tail90 vs. AR_Seasonal):")
+for (lbl, fc_cur) in [("US Polio", fc_pol), ("122-Cities P&I", fc_pi)]
+    for h in (2, 4)
+        @printf("  %-14s h=%dw | Top3=%+5.1f%% | Top6=%+5.1f%% | PIP_Wt=%+5.1f%% (Tail %+5.1f%%) | R05_Top3=%+5.1f%% | R05_LCB=%+5.1f%%\n",
+                lbl, h, fc_cur[h]["GCop_Top3"].dp, fc_cur[h]["GCop_Top6"].dp,
+                fc_cur[h]["GCop_PIP_Wt"].dp, fc_cur[h]["GCop_PIP_Wt"].tp,
+                fc_cur[h]["Renyi05_Top3"].dp, fc_cur[h]["Renyi05_LCB"].dp)
+    end
+end
+
+# Figure 5: Hard Top-K (K=3 & matched K=6) vs. True Differential-Ridge PIP Weighting & BBB-LCB
+fig5 = Figure(size = (980, 390))
+st_show = ["GCop_Top3", "GCop_Top6", "GCop_PIP_Wt", "Renyi05_Top3", "Renyi05_LCB"]
+cols_s  = [PAL.muted, PAL.slate, PAL.purple, PAL.sky, PAL.teal]
 
 for (idx, (fc_cur, ttl)) in enumerate([
-    (fc_pol, "A. US Polio: PIP Weighting Breaks −30% LogMSE (h=4w)"),
-    (fc_pi,  "B. 122-Cities P&I: Uncertainty Weighting Boosts h=2w"),
+    (fc_pol, "A. US Polio: Matched Top-6 vs. True PIP Ridge Weighting"),
+    (fc_pi,  "B. 122-Cities P&I: Matched Top-6 vs. PIP & LCB Screening"),
 ])
     ax = Axis(fig5[1, idx]; title = ttl, ylabel = "% Δ Overall LogMSE vs. AR_Seasonal",
-              xticks = (1:4, st_show), xticklabelrotation = 0.30)
+              xticks = (1:5, st_show), xticklabelrotation = 0.28)
     hlines!(ax, [0.0]; color = :black, linestyle = :dash)
     v2 = [fc_cur[2][s].dp for s in st_show]
     v4 = [fc_cur[4][s].dp for s in st_show]
-    barplot!(ax, (1:4) .- 0.18, v2; width = 0.34, color = [(c, 0.92) for c in cols_s], label = "h = 2 wks")
-    barplot!(ax, (1:4) .+ 0.18, v4; width = 0.34, color = [(c, 0.45) for c in cols_s],
+    barplot!(ax, (1:5) .- 0.18, v2; width = 0.34, color = [(c, 0.92) for c in cols_s], label = "h = 2 wks")
+    barplot!(ax, (1:5) .+ 0.18, v4; width = 0.34, color = [(c, 0.45) for c in cols_s],
              strokecolor = cols_s, strokewidth = 1.2, label = "h = 4 wks")
-    for k in 1:4
-        text!(ax, k - 0.18, v2[k]; text = @sprintf("%+.1f%%", v2[k]), fontsize = 7.8, align = (:center, :top), offset = (0, -2))
-        text!(ax, k + 0.18, v4[k]; text = @sprintf("%+.1f%%", v4[k]), fontsize = 7.8, align = (:center, :top), offset = (0, -2))
+    for k in 1:5
+        text!(ax, k - 0.18, v2[k]; text = @sprintf("%+.1f%%", v2[k]), fontsize = 7.5, align = (:center, :top), offset = (0, -2))
+        text!(ax, k + 0.18, v4[k]; text = @sprintf("%+.1f%%", v4[k]), fontsize = 7.5, align = (:center, :top), offset = (0, -2))
     end
-    ylims!(ax, min(minimum(v2), minimum(v4)) * 1.22, 1.5)
+    ylims!(ax, min(minimum(v2), minimum(v4)) * 1.24, 1.8)
     idx == 1 && axislegend(ax; position = :lb)
 end
 fig5
@@ -376,7 +404,7 @@ fig5
 
 1. **Exact Cross-Language Reference Parity:** Pure-stdlib `RenyiTransferEntropy.jl` matches CRAN `RTransferEntropy`, `infotheo`, `boot`, and R `stats` (Ince et al. 2017 GCMI + `digamma` + `qnorm`) to **~1–16 ULP** (`~1e-15` absolute), verified automatically in `test/test_r_reference_parity.jl`.
 2. **Nonparametric Uncertainty Without Parametric Assumptions:** `te_uncertainty`, `gcopula_te_uncertainty`, and `pairwise_te_uncertainty` deliver coherent credible intervals, directional probabilities $P(T_{i \to j} > T_{j \to i})$, and `Graphs.jl` edge-stability scores—with automatic bias-corrected pivotal intervals rescuing $q < 1$ Rényi coverage.
-3. **Uncertainty Improves Forecasting:** Weighting spatial neighbors by Bayesian `PIP` (`uncertainty_screen_predictors(..., mode=:pip)`) pushes US Polio 4-week forecasting from `-25.8%` to **`-30.2%` (`Tail -45.4%`)** and 122-Cities P&I 2-week forecasting from `-1.7%` to **`-3.1%` (`Tail -11.6%`)**!
+3. **True Differential PIP Ridge Weighting vs. Matched Cardinality:** Applying `sqrt.(PIP)` scaling to training-standardized predictors with `fit_ridge(...; standardize = false)` implements exact differential ridge shrinkage ($\lambda / \text{PIP}_k$) rather than letting column standardization cancel weights. Against the matched unweighted `GCop_Top6` control, `GCop_PIP_Wt` achieves virtually identical accuracy on both US Polio (`-33.3%` vs. `-33.9%` at `h=4w`, `Tail -50.1%`) and 122-Cities P&I (`-3.0%` vs. `-3.3%` at `h=2w`), showing that expanding from `Top3` (`-25.8%`) to `Top6` drives most of the Gaussian-copula gain while `Renyi05_LCB` improves over matched `Renyi05_Top3` on US Polio (`-17.3%` vs. `-16.3%` at `h=4w`).
 
 ## References
 

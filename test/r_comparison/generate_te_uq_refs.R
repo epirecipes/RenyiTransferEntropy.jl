@@ -139,14 +139,17 @@ weighted_gcop_r <- function(ux, uy, uz = NULL, w, h = 1L, reg = 1e-6) {
   }
   wt <- w[ts]
   S <- cov.wt(M, wt = wt, method = "ML")$cov
-  diag(S) <- diag(S) + reg
-  ld <- function(A) as.numeric(determinant(as.matrix(A), logarithm = TRUE)$modulus)
-  if (is.null(uz)) {
-    val <- 0.5 * (ld(S[c(1, 2), c(1, 2)]) + ld(S[c(2, 3), c(2, 3)]) - ld(S) - ld(S[2, 2, drop = FALSE]))
-  } else {
-    val <- 0.5 * (ld(S[c(1, 2, 4), c(1, 2, 4)]) + ld(S[c(2, 3, 4), c(2, 3, 4)]) - ld(S) - ld(S[c(2, 4), c(2, 4)]))
-  }
-  max(0.0, val) / log(2)
+  s_ff <- S[1, 1]
+  if (s_ff <= 1e-12) return(0.0)
+  # Predictor-only ridge regularization (matches gcopula_conditional_te & weighted_gcopula_te)
+  for (i in 2:ncol(S)) S[i, i] <- S[i, i] + reg
+  idx_red  <- if (is.null(uz)) c(2L) else c(2L, 4L)
+  idx_full <- if (is.null(uz)) c(2L, 3L) else c(2L, 4L, 3L)
+  c_red  <- S[idx_red, 1]
+  c_full <- S[idx_full, 1]
+  rss_red  <- max(1e-12, s_ff - as.numeric(crossprod(c_red,  solve(S[idx_red,  idx_red,  drop = FALSE], c_red))))
+  rss_full <- max(1e-12, s_ff - as.numeric(crossprod(c_full, solve(S[idx_full, idx_full, drop = FALSE], c_full))))
+  max(0.0, 0.5 * log(rss_red / rss_full)) / log(2)
 }
 
 gcop_analytic_r <- function(ux, uy, uz = NULL, h = 1L, reg = 1e-6, level = 0.95) {
@@ -166,7 +169,7 @@ gcop_analytic_r <- function(ux, uy, uz = NULL, h = 1L, reg = 1e-6, level = 0.95)
   te_bc <- te_hat - bias_bits
   z_crit <- qnorm(0.5 * (1.0 + level))
   z_hat <- atanh(rho)
-  se_z <- 1.0 / sqrt(max(neff - dz - 2.0, 2.0))
+  se_z <- 1.0 / sqrt(max(neff - dz - 3.0, 1.0))
   z_lo <- z_hat - z_crit * se_z
   z_hi <- z_hat + z_crit * se_z
   r_min <- if (z_lo <= 0 && 0 <= z_hi) 0.0 else min(abs(tanh(z_lo)), abs(tanh(z_hi)))
