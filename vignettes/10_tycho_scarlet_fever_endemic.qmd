@@ -289,6 +289,8 @@ fig6
 1. **Two Distinct Roles on the Rényi $q$-Spectrum:** On high-completeness (`98.8%`) Scarlet Fever data, **$q < 1$ (`0.5–0.75`)** sharpens geographic locality (`r = -0.365`, `1.43×` Near/Far vs. Shannon `-0.337`, `1.33×`), whereas **$q = 2.0$** delivers the strongest bulk endemic forecasting gains (`-3.41%` at $h=2$w and `-3.05%` at $h=4$w, beating Shannon at both horizons).
 2. **Regional Block-Diagonal Structure:** `Graphs.jl` networks and longitude-ordered TE matrices uncover tight Midwest–Northeast endemic transmission corridors (`IN → PA`, `OH ↔ PA`, `IL → IN/MI`) that survive the secular post-1945 antibiotic decline.
 
+*What's next:* Can strong retrospective spatial coupling ever **fail** to improve out-of-sample forecasting? **Vignette 11** investigates low-seasonality **US Hepatitis A**, where regional networks are unmistakable yet non-stationary rewiring makes static spatial forecasting degrade.
+
 ## References
 
 - van Panhuis, W. G., et al. (2018). Project Tycho 2.0 (Level 2 v1.1.0, CC-BY-4.0). *Zenodo* `https://doi.org/10.5281/zenodo.12608994`

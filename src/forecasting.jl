@@ -42,21 +42,44 @@ end
 
 """
     fit_ridge(X::AbstractMatrix{<:Real}, y::AbstractVector{<:Real};
-              λ::Real=1.0, standardize::Bool=true) -> (intercept, coef, μ, σ)
+              λ::Real=1.0, standardize::Bool=true,
+              feature_weights::Union{Nothing, AbstractVector{<:Real}}=nothing) -> (intercept, coef, μ, σ)
 
 Fit L2-regularized linear regression (unpenalized intercept).
 Requires finite inputs and `λ >= 0` (uses SVD/QR least squares when `λ == 0`).
 When `standardize = true` (default), each predictor column is centered and scaled to unit SD
-prior to ridge penalization; set `standardize = false` when passing pre-standardized or
-explicitly weighted predictors (e.g., `sqrt.(pip_weights)` differential ridge shrinkage).
+prior to ridge penalization. When `feature_weights` (non-negative vector of length `size(X, 2)`)
+is supplied, predictor `j` receives differential ridge penalty `λ / feature_weights[j]` on the
+standardized scale (equivalently scaling column `j` by `sqrt(feature_weights[j])` before ridge
+fitting and folding the weight back into `coef` so `predict_ridge(model, X_new)` operates
+directly on raw `X_new`; zero-weight predictors receive `coef[j] = 0.0`).
 """
-function fit_ridge(X::AbstractMatrix{<:Real}, y::AbstractVector{<:Real}; λ::Real=1.0, standardize::Bool=true)
+function fit_ridge(
+    X::AbstractMatrix{<:Real},
+    y::AbstractVector{<:Real};
+    λ::Real=1.0,
+    standardize::Bool=true,
+    feature_weights::Union{Nothing, AbstractVector{<:Real}}=nothing,
+)
     Base.require_one_based_indexing(X, y)
     n, p = size(X)
     length(y) == n || throw(DimensionMismatch("Rows of X ($n) must match length(y) ($(length(y)))."))
     n >= 1 || throw(ArgumentError("X and y must have at least 1 observation."))
     λf = Float64(λ)
     (isfinite(λf) && λf >= 0.0) || throw(ArgumentError("Ridge penalty λ must be finite and >= 0 (got $λ)."))
+
+    sw = nothing
+    if feature_weights !== nothing
+        length(feature_weights) == p ||
+            throw(DimensionMismatch("Length of feature_weights ($(length(feature_weights))) must match columns of X ($p)."))
+        sw = Vector{Float64}(undef, p)
+        @inbounds for j in 1:p
+            wj = Float64(feature_weights[j])
+            (isfinite(wj) && wj >= 0.0) ||
+                throw(ArgumentError("All feature_weights must be finite and >= 0 (got $wj at index $j)."))
+            sw[j] = sqrt(wj)
+        end
+    end
 
     yf = Float64.(y)
     all(isfinite, yf) || throw(ArgumentError("Target vector y contains non-finite values."))
@@ -78,7 +101,13 @@ function fit_ridge(X::AbstractMatrix{<:Real}, y::AbstractVector{<:Real}; λ::Rea
         s = (standardize && n > 1) ? std(col) : 1.0
         μ[j] = m
         σ[j] = (standardize && s > 1e-12) ? s : 1.0
-        Z[:, j] .= (col .- m) ./ σ[j]
+        if sw === nothing
+            Z[:, j] .= (col .- m) ./ σ[j]
+        elseif sw[j] == 0.0
+            Z[:, j] .= 0.0
+        else
+            Z[:, j] .= ((col .- m) ./ σ[j]) .* sw[j]
+        end
     end
 
     if λf == 0.0
@@ -95,6 +124,11 @@ function fit_ridge(X::AbstractMatrix{<:Real}, y::AbstractVector{<:Real}; λ::Rea
             G[i, i] += λf
         end
         β = Z' * (G \ yc)
+    end
+    if sw !== nothing
+        @inbounds for j in 1:p
+            β[j] = sw[j] == 0.0 ? 0.0 : β[j] * sw[j]
+        end
     end
     return (intercept=ȳ, coef=β, μ=μ, σ=σ)
 end

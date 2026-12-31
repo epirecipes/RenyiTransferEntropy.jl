@@ -15,10 +15,8 @@ For Shannon TE ($q = 1$), exact conditional independence $Y_{\text{fut}} \perp X
 Unconditional surrogates break $X_{\text{past}} \leftrightarrow C$ and therefore center around $0$ instead of the true escort-reweighted null baseline. **`ConditionalShuffle()`** solves this cleanly by permuting `X_past` **strictly within each unique stratum of $C = (Y_{\text{past}}, Z_{\text{past}})$**, preserving $P(X_{\text{past}} \mid C)$ exactly:
 
 ```{julia}
-using Printf
-using Random
-using Statistics
-using RenyiTransferEntropy
+include("tycho_helpers.jl")
+set_tycho_theme!()
 
 # Exact conditional-independence benchmark (Y[t+1] ⟂ X[t] | Z[t]):
 # When Z=1: X and Y_fut are deterministic (1); when Z=2: X and Y_fut are independent uniform {1, 2}.
@@ -45,7 +43,7 @@ r_cond_null   = conditional_renyi_te(x_ci, y_ci, z_ci; q = 2.0, h = 1,
 @assert abs(r_cond_null.effective_te) < 0.03 && r_cond_null.pvalue > 0.10
 ```
 
-For this reason, `RenyiTransferEntropy.jl` automatically uses **`ConditionalShuffle()`** as the default surrogate for `conditional_renyi_te` and whenever `q != 1` in `renyi_te` and `dewaved_renyi_te`.
+For this reason, `RenyiTransferEntropy.jl` automatically defaults to **`ConditionalShuffle()`** for `conditional_renyi_te` and whenever `q != 1` in `renyi_te` and `dewaved_renyi_te`.
 
 ## Resolving 4D Histogram Sparsity in Multi-Zone Outbreaks
 
@@ -83,53 +81,112 @@ end
 zone_names = ["Zone1", "Zone2", "Zone3", "Zone4"]
 nat_total = vec(sum(Y; dims = 2))
 
+# Full 4×4 pairwise matrices: Unconditional vs. Overlap-Safe De-Waved vs. Bin-Free GCopula
 pw = pairwise_te_matrix(Y; names = zone_names, q = 1.0, h = 2,
                         encoder = QuantileBins(3), surrogate = CircularShift(14),
                         nboot = 80, rng = MersenneTwister(11))
-n_sig_uncond = sum(pw.pvalue[i, j] <= 0.05 for i in 1:4, j in 1:4 if i != j)
-println("Unconditional pairwise Effective TE (h = 2, significant edges = $n_sig_uncond / 12)")
+
+E_dew = zeros(4, 4); P_dew = ones(4, 4)
+E_gc  = zeros(4, 4); P_gc  = ones(4, 4)
+for i in 1:4, j in 1:4
+    i == j && continue
+    x, y = Y[:, i], Y[:, j]
+    z_l2o = max.(0.0, nat_total .- x .- y)
+    rd = dewaved_renyi_te(x, y, nat_total; q = 1.0, h = 2, mode = :log_share,
+                          smooth_window = 2, leave_two_out = true,
+                          encoder = QuantileBins(3), surrogate = CircularShift(14),
+                          nboot = 80, rng = MersenneTwister(100 + 10i + j))
+    rg = gcopula_conditional_te(x, y, z_l2o; h = 2, surrogate = CircularShift(14),
+                                nboot = 80, rng = MersenneTwister(200 + 10i + j))
+    E_dew[i, j], P_dew[i, j] = rd.effective_te, rd.pvalue
+    E_gc[i, j],  P_gc[i, j]  = rg.effective_te, rg.pvalue
+end
+
+n_sig_uncond = count(i != j && pw.pvalue[i, j] <= 0.05 && pw.effective_te[i, j] > 0 for i in 1:4, j in 1:4)
+n_sig_dew    = count(i != j && P_dew[i, j] <= 0.05 && E_dew[i, j] > 0 for i in 1:4, j in 1:4)
+n_sig_gc     = count(i != j && P_gc[i, j] <= 0.05 && E_gc[i, j] > 0 for i in 1:4, j in 1:4)
+@printf("Significant edges (p <= 0.05): Unconditional = %d/12 | De-Waved 3D = %d/12 | GCopula = %d/12\n",
+        n_sig_uncond, n_sig_dew, n_sig_gc)
+
+# Figure 1: Macro-wave confounding pruning visualized as Graphs.SimpleDiGraph networks
+net_u = build_te_digraph(pw.effective_te, pw.pvalue; fdr_alpha = 0.05, top_k = 12, require_fdr = true)
+net_d = build_te_digraph(E_dew, P_dew; fdr_alpha = 0.05, top_k = 12, require_fdr = true)
+net_g = build_te_digraph(E_gc,  P_gc;  fdr_alpha = 0.05, top_k = 12, require_fdr = true)
+zgroups = ["Coupled", "Coupled", "Independent", "Independent"]
+gcols = Dict("Coupled" => PAL.navy, "Independent" => PAL.slate)
+
+fig1 = Figure(size = (980, 320))
+ax1 = Axis(fig1[1, 1])
+plot_clustered_te_network!(ax1, net_u, zone_names, zgroups;
+                           title = "A. Unconditional TE ($(ne(net_u.g)) FDR Edges: Wave Hairball)",
+                           group_colors = gcols, edge_color = PAL.crimson)
+ax2 = Axis(fig1[1, 2])
+plot_clustered_te_network!(ax2, net_d, zone_names, zgroups;
+                           title = "B. Overlap-Safe De-Waved 3D ($(ne(net_d.g)) FDR Edge$(ne(net_d.g) == 1 ? "" : "s"))",
+                           group_colors = gcols, edge_color = PAL.teal)
+ax3 = Axis(fig1[1, 3])
+plot_clustered_te_network!(ax3, net_g, zone_names, zgroups;
+                           title = "C. Bin-Free GCopula Cond ($(ne(net_g.g)) FDR Edge$(ne(net_g.g) == 1 ? "" : "s"))",
+                           group_colors = gcols, edge_color = PAL.purple)
+fig1
 ```
 
-Now compare 4D `conditional_renyi_te` (with default `ConditionalShuffle()`), overlap-safe `dewaved_renyi_te` (`smooth_window = 2 <= h = 2`), and bin-free `gcopula_conditional_te`:
+Now compare 4D `conditional_renyi_te` (with default `ConditionalShuffle()`), overlap-safe `dewaved_renyi_te` (`smooth_window = 2 <= h = 2`), and bin-free `gcopula_conditional_te` across the true spillover pair, reverse pair, and two independent null pairs:
 
 ```{julia}
 pairs_to_test = [
-    ("Zone1 -> Zone2 (TRUE)",    1, 2),
-    ("Zone2 -> Zone1 (reverse)", 2, 1),
-    ("Zone3 -> Zone4 (NULL)",    3, 4),
-    ("Zone1 -> Zone3 (NULL)",    1, 3),
+    ("Zone1 → Zone2 (TRUE)",    1, 2),
+    ("Zone2 → Zone1 (reverse)", 2, 1),
+    ("Zone3 → Zone4 (NULL)",    3, 4),
+    ("Zone1 → Zone3 (NULL)",    1, 3),
 ]
 
-println("Pair                     | Cond4D q=1 | Cond4D q=.5 | Dewav3D q=1 | Dewav3D q=.5 | GCopula")
-println("-------------------------+------------+-------------+-------------+--------------+---------")
-for (label, i, j) in pairs_to_test
+est_names = ["Cond4D q=1", "Cond4D q=0.5", "Dewav3D q=1", "Dewav3D q=0.5", "GCopula"]
+vals_mat = Matrix{Float64}(undef, length(pairs_to_test), length(est_names))
+pvals_mat = Matrix{Float64}(undef, length(pairs_to_test), length(est_names))
+
+for (row, (label, i, j)) in enumerate(pairs_to_test)
     x, y = Y[:, i], Y[:, j]
     z_l2o = max.(0.0, nat_total .- x .- y)
-
-    c10 = conditional_renyi_te(x, y, z_l2o; q = 1.0, h = 2,
-                               encoder = QuantileBins(3), nboot = 80, rng = MersenneTwister(21))
-    c05 = conditional_renyi_te(x, y, z_l2o; q = 0.5, h = 2,
-                               encoder = QuantileBins(3), nboot = 80, rng = MersenneTwister(22))
-    d10 = dewaved_renyi_te(x, y, nat_total; q = 1.0, h = 2,
-                           mode = :log_share, smooth_window = 2, leave_two_out = true,
-                           encoder = QuantileBins(3), surrogate = CircularShift(14),
-                           nboot = 80, rng = MersenneTwister(23))
-    d05 = dewaved_renyi_te(x, y, nat_total; q = 0.5, h = 2,
-                           mode = :log_share, smooth_window = 2, leave_two_out = true,
-                           encoder = QuantileBins(3),
-                           nboot = 80, rng = MersenneTwister(24))
-    gc  = gcopula_conditional_te(x, y, z_l2o; h = 2,
-                                 surrogate = CircularShift(14), nboot = 80,
-                                 rng = MersenneTwister(25))
-
-    fmt(r) = @sprintf("%+.3f%s", r.effective_te, r.pvalue <= 0.05 ? "*" : " ")
-    @printf("%-24s |   %s   |    %s   |    %s   |     %s    | %s\n",
-            label, fmt(c10), fmt(c05), fmt(d10), fmt(d05), fmt(gc))
-
+    res_row = (
+        conditional_renyi_te(x, y, z_l2o; q = 1.0, h = 2, encoder = QuantileBins(3), nboot = 80, rng = MersenneTwister(21)),
+        conditional_renyi_te(x, y, z_l2o; q = 0.5, h = 2, encoder = QuantileBins(3), nboot = 80, rng = MersenneTwister(22)),
+        dewaved_renyi_te(x, y, nat_total; q = 1.0, h = 2, mode = :log_share, smooth_window = 2,
+                         leave_two_out = true, encoder = QuantileBins(3), surrogate = CircularShift(14),
+                         nboot = 80, rng = MersenneTwister(23)),
+        dewaved_renyi_te(x, y, nat_total; q = 0.5, h = 2, mode = :log_share, smooth_window = 2,
+                         leave_two_out = true, encoder = QuantileBins(3), nboot = 80, rng = MersenneTwister(24)),
+        gcopula_conditional_te(x, y, z_l2o; h = 2, surrogate = CircularShift(14), nboot = 80, rng = MersenneTwister(25)),
+    )
+    for (c, r) in enumerate(res_row)
+        vals_mat[row, c] = r.effective_te
+        pvals_mat[row, c] = r.pvalue
+    end
     if i == 1 && j == 2
-        @assert d10.pvalue <= 0.05 && gc.pvalue <= 0.05
+        @assert res_row[3].pvalue <= 0.05 && res_row[5].pvalue <= 0.05
     end
 end
+
+# Figure 2: 4D Histogram Sparsity vs. De-Waved 3D & Bin-Free GCopula Recovery
+fig2 = Figure(size = (940, 340))
+ax = Axis(fig2[1, 1];
+          title = "4D Conditional Sparsity vs. De-Waved 3D & Bin-Free GCopula (N = 320 days, * = p ≤ 0.05)",
+          ylabel = "Effective TE (bits)",
+          xticks = (1:4, [p[1] for p in pairs_to_test]))
+hlines!(ax, [0.0]; color = :black, linewidth = 1.0, linestyle = :dash)
+cols_e = [PAL.muted, PAL.coral, PAL.navy, PAL.teal, PAL.purple]
+offsets = range(-0.32, 0.32; length = 5)
+for c in 1:5
+    barplot!(ax, (1:4) .+ offsets[c], vals_mat[:, c]; width = 0.14, color = cols_e[c], label = est_names[c])
+    for row in 1:4
+        if pvals_mat[row, c] <= 0.05 && vals_mat[row, c] > 0
+            text!(ax, row + offsets[c], vals_mat[row, c] + 0.004; text = "*",
+                  fontsize = 11, font = :bold, align = (:center, :bottom))
+        end
+    end
+end
+axislegend(ax; position = :rt, nbanks = 2)
+fig2
 ```
 
 ## One-Step-Ahead Causal Residual De-Waving for Continuous Series
@@ -153,8 +210,10 @@ println("One-step-ahead causal residual de-waved RTE (Zone1 -> Zone2): ", r_res)
 
 ::: {.callout-important}
 ### Caveats on Ratio De-Waving & Endogenous Mediators
-Dividing two independent series by a common autocorrelated denominator `z` can still induce ratio dependence, and when large hubs *generate* the aggregate wave (like UK measles megacities, Vignette 6), conditioning on the aggregate total introduces mediator bias. Always cross-check `dewaved_renyi_te` against `gcopula_conditional_te` and exogenous seasonal conditioning.
+Dividing two independent series by a common autocorrelated denominator `z` can still induce ratio dependence, and when large hubs *generate* the aggregate wave (like UK measles megacities in Vignette 6), conditioning on the aggregate total introduces mediator bias. Always cross-check `dewaved_renyi_te` against `gcopula_conditional_te` and exogenous seasonal conditioning.
 :::
+
+*What's next:* Discovering genuine leading predictors is half the battle—turning them into real-time forecasts when the target itself arrives with a reporting lag is the other half. **Vignette 4** introduces lag-aligned screening (`target_lag`), regularized Ridge vs. nonlinear extrapolation under epidemic surges, and proper Hub scoring rules.
 
 ## References
 

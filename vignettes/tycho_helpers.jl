@@ -135,36 +135,94 @@ function spearman_r(a::AbstractVector{<:Real}, b::AbstractVector{<:Real})
     return cor(average_ranks(Float64.(a[idx])), average_ranks(Float64.(b[idx])))
 end
 
-function bh_fdr(pvals::AbstractVector{Float64})
-    m = length(pvals)
-    q = fill(NaN, m)
-    fin = findall(isfinite, pvals)
-    isempty(fin) && return q
-    ord = sort(fin; by = i -> pvals[i])
-    mf = length(ord)
-    running = 1.0
-    for rk in mf:-1:1
-        idx = ord[rk]
-        running = min(running, pvals[idx] * mf / rk)
-        q[idx] = running
+bh_fdr(pvals::AbstractVector{<:Real}) = adjust_pvalues(pvals; method = :bh)
+bh_fdr_matrix(P::AbstractMatrix{<:Real}) = adjust_pvalues(P; method = :bh, ignore_diagonal = true)
+
+function read_ref_csv(path::AbstractString)
+    lines = filter(!isempty, readlines(path))
+    hdr = String.(split(lines[1], ','))
+    cols = Dict(h => String[] for h in hdr)
+    for line in lines[2:end]
+        for (h, v) in zip(hdr, split(line, ','))
+            push!(cols[h], String(v))
+        end
     end
-    return q
+    return cols, length(lines) - 1
 end
 
-function bh_fdr_matrix(P::AbstractMatrix{Float64})
-    M = size(P, 1)
-    pvec = Float64[]
-    coords = Tuple{Int, Int}[]
-    for i in 1:M, j in 1:M
-        i == j && continue
-        push!(pvec, P[i, j]); push!(coords, (i, j))
+ulp_unit(a::Real, b::Real) = abs(Float64(a) - Float64(b)) / eps(max(1.0, abs(Float64(b))))
+
+function load_uk_measles_panel()
+    cities = String[]; is_hub = Bool[]; lons = Float64[]; lats = Float64[]
+    pop_le1955 = Float64[]; pop_le1958 = Float64[]; pops_full = Float64[]
+    open(joinpath(TYCHO_DATA_DIR, "uk_measles_16city_meta.csv")) do io
+        readline(io)
+        for line in eachline(io)
+            isempty(line) && continue
+            f = parse_csv_line(line)
+            push!(cities, f[1])
+            push!(is_hub, parse(Int, f[2]) == 1)
+            push!(lons, parse(Float64, f[3]))
+            push!(lats, parse(Float64, f[4]))
+            push!(pop_le1955, parse(Float64, f[5]))
+            push!(pop_le1958, parse(Float64, f[6]))
+            push!(pops_full,  parse(Float64, f[7]))
+        end
     end
-    qvec = bh_fdr(pvec)
-    Q = fill(NaN, M, M)
-    for (k, (i, j)) in enumerate(coords)
-        Q[i, j] = qvec[k]
+    M = length(cities)
+    dates = Date[]; panel_agg = Float64[]; rows_Y = Vector{Float64}[]
+    open(joinpath(TYCHO_DATA_DIR, "uk_measles_16city.csv")) do io
+        hdr = parse_csv_line(readline(io))
+        @assert hdr[3:end] == cities "Header city order mismatch"
+        for line in eachline(io)
+            isempty(line) && continue
+            f = parse_csv_line(line)
+            push!(dates, Date(f[1]))
+            push!(panel_agg, parse(Float64, f[2]))
+            push!(rows_Y, [parse(Float64, f[2 + j]) for j in 1:M])
+        end
     end
-    return Q
+    T = length(dates)
+    @assert all(dates[t] - dates[t - 1] == Day(7) for t in 2:T) "Expected exact 7-day spacing"
+    Y = [rows_Y[t][j] for t in 1:T, j in 1:M]
+    @assert all(isfinite, Y) && all(isfinite, panel_agg)
+    D_km = [i == j ? 0.0 : haversine_km(lons[i], lats[i], lons[j], lats[j]) for i in 1:M, j in 1:M]
+    cal_phase4 = [clamp(floor(Int, (dayofyear(dt) - 1) / (366.0 / 4.0)) + 1, 1, 4) for dt in dates]
+    return (
+        cities = cities, is_hub = is_hub, lons = lons, lats = lats,
+        pop_le1955 = pop_le1955, pop_le1958 = pop_le1958, pops_full = pops_full,
+        dates = dates, panel_agg = panel_agg, Y = Y, L = log1p.(Y),
+        D_km = D_km, cal_phase4 = cal_phase4,
+    )
+end
+
+function load_bdbv_panel()
+    codes = String[]; names = String[]; parents = String[]
+    open(joinpath(TYCHO_DATA_DIR, "bdbv_top12_meta.csv")) do io
+        readline(io)
+        for line in eachline(io)
+            isempty(line) && continue
+            f = parse_csv_line(line)
+            push!(codes, f[1]); push!(names, f[2]); push!(parents, f[3])
+        end
+    end
+    M = length(codes)
+    days = Date[]; nat_daily = Float64[]; rows_Y = Vector{Float64}[]
+    open(joinpath(TYCHO_DATA_DIR, "bdbv_top12_daily.csv")) do io
+        hdr = parse_csv_line(readline(io))
+        @assert hdr[3:end] == codes "Header health-zone order mismatch"
+        for line in eachline(io)
+            isempty(line) && continue
+            f = parse_csv_line(line)
+            push!(days, Date(f[1]))
+            push!(nat_daily, parse(Float64, f[2]))
+            push!(rows_Y, [parse(Float64, f[2 + j]) for j in 1:M])
+        end
+    end
+    T = length(days)
+    Y = [rows_Y[t][j] for t in 1:T, j in 1:M]
+    return (codes = codes, names = names, parents = parents, days = days,
+            nat_daily = nat_daily, Y = Y, L = log1p.(Y))
 end
 
 function seasonal_r2(v::AbstractVector{Float64})
@@ -806,4 +864,175 @@ function plot_forecast_bars(
     end
     Label(fig[0, :], title; fontsize = 13.5, font = :bold)
     return fig
+end
+
+# Simplified England & Wales coastline polygon (lon, lat) for UK Measles spatial network maps
+const EW_COAST_LON = Float64[
+    -5.70, -5.00, -4.15, -3.50, -2.50, -1.95, -1.10, -0.10,  0.65,  1.42,
+     1.35,  0.75,  1.15,  1.75,  1.30,  0.40,  0.20,  0.00,  0.15, -0.45,
+    -1.05, -1.45, -1.65, -2.05, -2.70, -3.15, -3.60, -3.05, -2.95, -3.10,
+    -3.80, -4.55, -4.15, -4.60, -5.25, -4.85, -3.95, -3.15, -2.75, -3.45,
+    -4.20, -4.95, -5.70,
+]
+const EW_COAST_LAT = Float64[
+    50.06, 50.25, 50.36, 50.62, 50.60, 50.72, 50.79, 50.82, 50.86, 51.15,
+    51.40, 51.52, 51.85, 52.45, 52.95, 52.85, 53.30, 53.60, 54.05, 54.50,
+    54.62, 55.02, 55.50, 55.78, 55.05, 54.85, 54.50, 54.08, 53.55, 53.35,
+    53.32, 53.20, 52.60, 52.08, 51.85, 51.62, 51.58, 51.45, 51.55, 51.20,
+    51.22, 50.60, 50.06,
+]
+
+const UK_LABEL_OFFSETS = Dict(
+    "London"       => ( 0.42, -0.10),
+    "Birmingham"   => (-0.62, -0.05),
+    "Liverpool"    => (-0.62,  0.03),
+    "Manchester"   => ( 0.02,  0.22),
+    "Sheffield"    => (-0.52,  0.14),
+    "Bristol"      => ( 0.45, -0.05),
+    "Cardiff"      => (-0.55,  0.00),
+    "Sunderland"   => ( 0.58,  0.05),
+    "Luton"        => ( 0.42,  0.10),
+    "Blackburn"    => (-0.18,  0.24),
+    "Northampton"  => ( 0.65,  0.05),
+    "Rotherham"    => ( 0.60,  0.12),
+    "Wigan"        => (-0.48,  0.20),
+    "Watford"      => (-0.52,  0.05),
+    "Worthing"     => ( 0.52, -0.14),
+    "Chesterfield" => ( 0.65, -0.14),
+)
+
+"""
+    plot_uk_te_network!(ax, net, cities, lons, lats, is_hub; title="", edge_color=PAL.navy)
+
+Render a `Graphs.SimpleDiGraph` of UK cities onto a clean England & Wales map backdrop.
+Above-CCS hubs are plotted as diamonds; below-CCS satellites as circles.
+"""
+function plot_uk_te_network!(
+    ax, net, cities::AbstractVector{<:AbstractString},
+    lons::AbstractVector{Float64}, lats::AbstractVector{Float64},
+    is_hub::AbstractVector{Bool};
+    title::AbstractString = "",
+    edge_color = PAL.navy,
+    net_clim::Float64 = NaN,
+)
+    poly!(ax, Point2f.(EW_COAST_LON, EW_COAST_LAT);
+          color = PAL.land, strokecolor = PAL.coast, strokewidth = 1.1)
+
+    g = net.g; ew = net.edge_w
+    wvals = collect(values(ew))
+    wmin = isempty(wvals) ? 0.0 : minimum(wvals)
+    wmax = isempty(wvals) ? 1.0 : maximum(wvals)
+    wspan = max(wmax - wmin, 1e-6)
+
+    for e in sort(collect(edges(g)); by = e -> get(ew, (src(e), dst(e)), 0.0))
+        u, v = src(e), dst(e)
+        w = get(ew, (u, v), 0.0)
+        frac = clamp((w - wmin) / wspan, 0.0, 1.0)
+        draw_curved_arrow!(ax, lons[u], lats[u], lons[v], lats[v];
+                           curve = 0.16, color = (edge_color, 0.32 + 0.62 * frac),
+                           linewidth = 1.0 + 2.4 * frac,
+                           head_len = 0.14 + 0.09 * frac,
+                           head_width = 0.065 + 0.04 * frac,
+                           shorten_start = 0.12, shorten_end = 0.16)
+    end
+
+    pr = net.pagerank
+    pr_norm = (pr .- minimum(pr)) ./ max(maximum(pr) - minimum(pr), 1e-6)
+    msizes = 11.0 .+ 11.0 .* pr_norm
+    nmax = isnan(net_clim) ? max(maximum(abs, net.net_out), 1e-4) : net_clim
+
+    hub_idx = findall(is_hub)
+    sat_idx = findall(.!is_hub)
+    sc = scatter!(ax, lons[hub_idx], lats[hub_idx];
+                  marker = :diamond, markersize = msizes[hub_idx] .+ 2.0,
+                  color = net.net_out[hub_idx], colormap = Reverse(:RdBu),
+                  colorrange = (-nmax, nmax), strokecolor = colorant"#1E293B", strokewidth = 1.2)
+    scatter!(ax, lons[sat_idx], lats[sat_idx];
+             marker = :circle, markersize = msizes[sat_idx],
+             color = net.net_out[sat_idx], colormap = Reverse(:RdBu),
+             colorrange = (-nmax, nmax), strokecolor = colorant"#475569", strokewidth = 0.9)
+
+    for i in eachindex(cities)
+        ox, oy = get(UK_LABEL_OFFSETS, cities[i], (0.0, 0.15))
+        text!(ax, lons[i] + ox, lats[i] + oy;
+              text = cities[i], fontsize = is_hub[i] ? 8.4 : 7.6,
+              font = is_hub[i] ? :bold : :regular,
+              color = colorant"#1E293B", align = (:center, :center))
+    end
+
+    xlims!(ax, -5.8, 2.2)
+    ylims!(ax, 49.9, 55.9)
+    hidedecorations!(ax)
+    hidespines!(ax)
+    ax.title = title
+    return sc
+end
+
+"""
+    plot_clustered_te_network!(ax, net, labels, groups; title="", group_colors=..., edge_color=PAL.navy)
+
+Render a `Graphs.SimpleDiGraph` arranged by group/province clusters on a clean circular layout
+with curved directed arrows, group-colored nodes, and external labels.
+"""
+function plot_clustered_te_network!(
+    ax, net, labels::AbstractVector{<:AbstractString},
+    groups::AbstractVector{<:AbstractString};
+    title::AbstractString = "",
+    group_colors::Dict{String, <:Any} = Dict{String, Any}(),
+    edge_color = PAL.navy,
+)
+    M = length(labels)
+    ug = unique(groups)
+    # Order nodes by group so members of each province/cluster sit contiguously on the circle
+    ord = vcat([findall(==(g), groups) for g in ug]...)
+    angles = Dict{Int, Float64}()
+    for (pos, idx) in enumerate(ord)
+        angles[idx] = 2π * (pos - 1) / M + π / 6
+    end
+    xs = [cos(angles[i]) for i in 1:M]
+    ys = [sin(angles[i]) for i in 1:M]
+
+    g = net.g; ew = net.edge_w
+    wvals = collect(values(ew))
+    wmin = isempty(wvals) ? 0.0 : minimum(wvals)
+    wmax = isempty(wvals) ? 1.0 : maximum(wvals)
+    wspan = max(wmax - wmin, 1e-6)
+
+    for e in sort(collect(edges(g)); by = e -> get(ew, (src(e), dst(e)), 0.0))
+        u, v = src(e), dst(e)
+        w = get(ew, (u, v), 0.0)
+        frac = clamp((w - wmin) / wspan, 0.0, 1.0)
+        same_grp = groups[u] == groups[v]
+        ecol = same_grp ? edge_color : PAL.coral
+        draw_curved_arrow!(ax, xs[u], ys[u], xs[v], ys[v];
+                           curve = 0.16, color = (ecol, 0.35 + 0.60 * frac),
+                           linewidth = 1.0 + 2.5 * frac,
+                           head_len = 0.11 + 0.05 * frac,
+                           head_width = 0.055 + 0.025 * frac,
+                           shorten_start = 0.15, shorten_end = 0.18)
+    end
+
+    default_cols = [PAL.navy, PAL.teal, PAL.coral, PAL.purple, PAL.gold]
+    gcol_map = Dict(g => get(group_colors, g, default_cols[mod1(k, length(default_cols))])
+                    for (k, g) in enumerate(ug))
+    deg = [outdegree(g, i) + indegree(g, i) for i in 1:M]
+    msizes = [16.0 + 2.2 * min(d, 8) for d in deg]
+    ncols = [gcol_map[groups[i]] for i in 1:M]
+
+    scatter!(ax, xs, ys; markersize = msizes, color = ncols,
+             strokecolor = :white, strokewidth = 1.6)
+    for i in 1:M
+        r_lbl = 1.24
+        lx, ly = r_lbl * xs[i], r_lbl * ys[i]
+        ha = xs[i] > 0.25 ? :left : (xs[i] < -0.25 ? :right : :center)
+        text!(ax, lx, ly; text = labels[i], fontsize = 8.4, font = :bold,
+              color = colorant"#1E293B", align = (ha, :center))
+    end
+
+    xlims!(ax, -1.72, 1.72)
+    ylims!(ax, -1.52, 1.52)
+    hidedecorations!(ax)
+    hidespines!(ax)
+    ax.title = title
+    return gcol_map
 end

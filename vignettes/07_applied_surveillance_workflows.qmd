@@ -1,198 +1,233 @@
 ---
-title: "7. Applied Surveillance: Outbreak Spillover (BDBV) & Hospital Harm (NHS-EAD)"
-subtitle: "Leave-two-out de-waved spillover in the 2026 DRC Bundibugyo Ebola outbreak, lag-3 operational de-waving on hospital harm, and a cross-domain decision guide"
+title: "7. Emerging Outbreak Spillover: DRC Bundibugyo Ebola (BDBV)"
+subtitle: "Pruning shared national-wave confounding with leave-two-out de-waved 3D RTE and bin-free Gaussian-copula TE, Graphs.jl health-zone networks, and signed mid-PIT corridor verification"
 engine: julia
 ---
 
-## Three Archetypes of Epidemic Confounding
+## Emerging Multi-Zone Outbreaks vs. Endemic Metapopulations
 
-Across real-world infectious disease and health-system surveillance, **the right transfer-entropy conditioning strategy depends on how the shared macro wave is generated**:
+In **Vignette 6**, pre-vaccination UK measles behaved as an endemic metapopulation whose largest megacities *generated* the national biennial wave—meaning exogenous calendar-phase conditioning preserved the global hub hierarchy.
 
-1. **Emerging multi-zone outbreak (DRC Bundibugyo Ebola, `BDBV`):** Dozens of health zones share a diffuse national epidemic wave and reporting cadence. Here, **leave-two-out national de-waving (`dewaved_renyi_te(..., leave_two_out = true)`)** prunes synchronized macro-wave artifacts down to geographically adjacent highway/border spillover corridors while retaining 27-cell sample efficiency at $q = 0.5$.
-2. **Operational hospital surveillance (Bristol `NHS-EAD`):** Hundreds of near-real-time hospital metrics share an external winter congestion wave under a 3-day target reporting lag ($\delta_Y = 3$). Here, **causal residual de-waving (`mode = :residual`, `causal_expanding = true`)** and **`gcopula_conditional_te(..., target_lag = 3)`** collapse non-causal pediatric winter co-seasonal proxies while retaining acute adult hospital triggers.
-3. **Endemic metapopulation with pacemaker megacities (`UK Measles`, Vignette 6):** Megacities *generate* the national biennial wave, so conditioning on **exogenous school-term seasonality** preserves the global hub hierarchy while national de-waving zooms into ultra-local twin-city spillover.
+An **emerging multi-zone outbreak** such as the **2026 DRC Bundibugyo Ebola (`BDBV`)** epidemic poses the opposite confounding challenge:
 
-In this final vignette, we walk through a live **DRC BDBV Ebola** health-zone spillover analysis on `data/bdbv/`, connect it to the **NHS-EAD** operational pattern, and synthesize a practical recipe table for choosing estimators across domains.
+- Health zones across **Ituri** and **Nord Kivu** ride a **shared, non-periodic national epidemic wave** and common surveillance cadence over a short 9-month horizon ($T = 286$ mature days).
+- Unconditional transfer entropy lights up dozens of inter-zone edges simply because every zone rises and falls with the national wave.
+- Full 4D discrete `conditional_renyi_te` on $N = 286$ daily observations suffers severe histogram sparsity ($3^4 = 81$ cells), collapsing power—especially at tail-weighted Rényi order $q = 0.5$.
+- **Leave-two-out de-waved 3D RTE** (`dewaved_renyi_te(..., mode = :log_share, smooth_window = 7, leave_two_out = true)`) and **bin-free Gaussian-copula conditional TE** (`gcopula_conditional_te`) strip the shared national wave cleanly while retaining sample efficiency to reveal local intra-province spillover corridors!
 
-## Case Study: 2026 DRC Bundibugyo Ebola (BDBV) Health-Zone Spillover
+## 1. Loading & Visualizing the 2026 DRC Bundibugyo Ebola Panel
 
-We load the self-contained mature daily confirmed-case panel (`vignettes/data/bdbv_top12_daily.csv`, exported from `InsightNet-US/BDBV-Modeling-Hub` `as_of = 2026-12-27`, mature onset dates `2026-03-03` through `2026-12-13`) for the **top 12 active health zones** across Ituri, Nord Kivu, and Haut-Uélé (132 ordered pairs) at lag $h = 7$ days:
+We load the self-contained mature daily confirmed-case panel (`vignettes/data/bdbv_top12_daily.csv`, exported from `InsightNet-US/BDBV-Modeling-Hub`, `as_of = 2026-12-27`, mature onset dates `2026-03-03` through `2026-12-13`) for the **top 12 active health zones** across Ituri (8 zones) and Nord Kivu (4 zones), yielding $12 \times 11 = 132$ ordered pairs at biological serial-interval lag $h = 7$ days:
 
 ```{julia}
-using Dates
-using Printf
-using Random
-using Statistics
-using RenyiTransferEntropy
+include("tycho_helpers.jl")
+set_tycho_theme!()
 
-function parse_csv_line(line::AbstractString)
-    fields = String[]; buf = IOBuffer(); in_quotes = false
-    for c in line
-        if c == '"'
-            in_quotes = !in_quotes
-        elseif c == ',' && !in_quotes
-            push!(fields, String(take!(buf)))
-        else
-            write(buf, c)
-        end
-    end
-    push!(fields, String(take!(buf)))
-    return fields
-end
+bd = load_bdbv_panel()
+T, M = size(bd.Y)
+ituri_idx = findall(==("Ituri"), bd.parents)
+nkivu_idx = findall(==("Nord Kivu"), bd.parents)
 
-vdata_dir = joinpath(@__DIR__, "data")
+println("Loaded BDBV mature daily panel: $T days ($(first(bd.days)) to $(last(bd.days))), top $M health zones")
+println("Top 6 zones: ", join(["$(bd.names[i]) ($(bd.parents[i]), $(round(Int, sum(bd.Y[:, i]))))" for i in 1:6], ", "))
 
-# 1. Load top-12 active health zone metadata
-top_hz = String[]
-loc_name = Dict{String, String}()
-loc_parent = Dict{String, String}()
-open(joinpath(vdata_dir, "bdbv_top12_meta.csv")) do io
-    readline(io)
-    for line in eachline(io)
-        isempty(line) && continue
-        f = parse_csv_line(line)
-        push!(top_hz, f[1])
-        loc_name[f[1]] = f[2]
-        loc_parent[f[1]] = f[3]
-    end
-end
-M = length(top_hz)
+# Figure 1: National Wave & Province-Grouped Daily Confirmed Incidence (7-day rolling mean)
+fig1 = Figure(size = (960, 350))
+ax1 = Axis(fig1[1, 1];
+           title = "A. DRC National Wave vs. Province Subtotals (7-Day Rolling Mean)",
+           xlabel = "Days Since 2026-03-03", ylabel = "Daily Confirmed Cases")
+t_idx = 1:T
+lines!(ax1, t_idx, rolling_mean(bd.nat_daily, 7); color = :black, linewidth = 2.4, label = "DRC National Total")
+lines!(ax1, t_idx, rolling_mean(vec(sum(bd.Y[:, ituri_idx]; dims = 2)), 7); color = PAL.navy, linewidth = 2.0, label = "Ituri (8 Top Zones)")
+lines!(ax1, t_idx, rolling_mean(vec(sum(bd.Y[:, nkivu_idx]; dims = 2)), 7); color = PAL.teal, linewidth = 2.0, label = "Nord Kivu (4 Top Zones)")
+axislegend(ax1; position = :rt)
 
-# 2. Load mature daily panel (286 days: 2026-03-03 to 2026-12-13) + DRC national total (CD)
-days = Date[]
-nat_daily = Float64[]
-rows_Y = Vector{Float64}[]
-open(joinpath(vdata_dir, "bdbv_top12_daily.csv")) do io
-    hdr = parse_csv_line(readline(io))
-    @assert hdr[3:end] == top_hz "Header health-zone order mismatch"
-    for line in eachline(io)
-        isempty(line) && continue
-        f = parse_csv_line(line)
-        push!(days, Date(f[1]))
-        push!(nat_daily, parse(Float64, f[2]))
-        push!(rows_Y, [parse(Float64, f[2 + j]) for j in 1:M])
-    end
-end
-T = length(days)
-Y = [rows_Y[t][j] for t in 1:T, j in 1:M]
-
-println("Loaded BDBV mature daily panel: $T days ($(first(days)) to $(last(days))), top $M health zones")
-println("Top 6 zones: ", join(["$(loc_name[c]) ($(loc_parent[c]), $(round(Int, sum(Y[:, i]))))" for (i, c) in enumerate(top_hz[1:6])], ", "))
+ax2 = Axis(fig1[1, 2];
+           title = "B. Cumulative Confirmed Cases by Health Zone",
+           xlabel = "Total Confirmed Cases (Mature Window)",
+           yticks = (1:M, reverse(bd.names)))
+tots_bd = [sum(bd.Y[:, i]) for i in 1:M]
+rev_cols = [bd.parents[i] == "Ituri" ? PAL.navy : PAL.teal for i in reverse(1:M)]
+barplot!(ax2, 1:M, reverse(tots_bd); direction = :x, color = rev_cols)
+fig1
 ```
 
-## Pruning Shared Macro-Wave Confounding with `dewaved_renyi_te` & `gcopula_conditional_te`
+## 2. Pruning Shared-Wave Confounding & Visualizing Health-Zone `Graphs.jl` Networks
 
-Now compare **unconditional `renyi_te` ($q = 1.0$)**, **4D `conditional_renyi_te` ($q = 0.5$)**, **leave-two-out `dewaved_renyi_te` ($q = 1.0$ and $q = 0.5$)**, and **bin-free `gcopula_conditional_te`** across all 132 ordered health-zone pairs at lag $h = 7$ days:
+Now let's compare all five estimators across all 132 ordered health-zone pairs at lag $h = 7$ days (`smooth_window = 7 <= h = 7`, strictly overlap-free):
+
+1. **Unconditional Hurdle RTE ($q = 1.0$)** — confounded by the shared national epidemic curve;
+2. **4D Conditional RTE on National Wave ($q = 1.0$)** — hits 54–81 cell histogram sparsity on $T = 286$ days;
+3. **Leave-Two-Out De-Waved 3D RTE ($q = 1.0$)** — compact 27-cell representation after stripping the leave-two-out national wave;
+4. **Leave-Two-Out De-Waved Arimoto–Rényi TE ($q = 0.5$)** — tail-weighted Arimoto TE (which is exact zero under conditional independence $\forall q > 0$, allowing autocorrelation-preserving `CircularShift(14)` on 7-day smoothed series without JKS escort drift); and
+5. **Bin-Free Gaussian-Copula Conditional TE** — continuous rank-normal cross-check.
 
 ```{julia}
 h_lag = 7
 nboot = 60
 
-n_uncond = 0
-n_cond4d_q05 = 0
-n_dew_q10 = 0
-n_dew_q05 = 0
-n_gcop = 0
-
-survivors = NamedTuple[]
+E_unc  = zeros(M, M); P_unc  = ones(M, M)
+E_c4d  = zeros(M, M); P_c4d  = ones(M, M)
+E_dew1 = zeros(M, M); P_dew1 = ones(M, M)
+E_ari5 = zeros(M, M); P_ari5 = ones(M, M)
+E_gcop = zeros(M, M); P_gcop = ones(M, M)
 
 for i in 1:M, j in 1:M
     i == j && continue
     rng = MersenneTwister(5000 + 37 * i + j)
-    x, y = Y[:, i], Y[:, j]
-    z_l2o = rolling_mean(max.(0.0, nat_daily .- x .- y), 7)
+    x, y = bd.Y[:, i], bd.Y[:, j]
+    z_raw = max.(0.0, bd.nat_daily .- x .- y)
+    z_l2o = rolling_mean(z_raw, 7)
+    ux = dewaved_series(x, z_raw; mode = :log_share, smooth_window = 7)
+    uy = dewaved_series(y, z_raw; mode = :log_share, smooth_window = 7)
 
     ru  = renyi_te(x, y; q = 1.0, h = h_lag, encoder = HurdleBins(2),
                    surrogate = CircularShift(14), nboot = nboot, rng = rng)
-    rc5 = conditional_renyi_te(x, y, z_l2o; q = 0.5, h = h_lag,
+    rc1 = conditional_renyi_te(x, y, z_l2o; q = 1.0, h = h_lag,
                                encoder = HurdleBins(2), encoder_z = QuantileBins(2),
-                               nboot = nboot, rng = rng)
-    rd1 = dewaved_renyi_te(x, y, nat_daily; q = 1.0, h = h_lag,
+                               surrogate = CircularShift(14), nboot = nboot, rng = rng)
+    rd1 = dewaved_renyi_te(x, y, bd.nat_daily; q = 1.0, h = h_lag,
                            mode = :log_share, smooth_window = 7, leave_two_out = true,
                            encoder = QuantileBins(3), surrogate = CircularShift(14),
                            nboot = nboot, rng = rng)
-    rd5 = dewaved_renyi_te(x, y, nat_daily; q = 0.5, h = h_lag,
-                           mode = :log_share, smooth_window = 7, leave_two_out = true,
-                           encoder = QuantileBins(3),
-                           nboot = nboot, rng = rng)
+    ra5 = arimoto_te(ux, uy; q = 0.5, h = h_lag, encoder = QuantileBins(3),
+                     surrogate = CircularShift(14), nboot = nboot, rng = rng)
     rgc = gcopula_conditional_te(rolling_mean(x, 7), rolling_mean(y, 7), z_l2o;
                                  h = h_lag, surrogate = CircularShift(14),
                                  nboot = nboot, rng = rng)
 
-    n_uncond     += (ru.pvalue  <= 0.05 && ru.effective_te  > 0)
-    n_cond4d_q05 += (rc5.pvalue <= 0.05 && rc5.effective_te > 0)
-    n_dew_q10    += (rd1.pvalue <= 0.05 && rd1.effective_te > 0)
-    n_dew_q05    += (rd5.pvalue <= 0.05 && rd5.effective_te > 0)
-    n_gcop       += (rgc.pvalue <= 0.05 && rgc.effective_te > 0)
+    E_unc[i, j],  P_unc[i, j]  = ru.effective_te,  ru.pvalue
+    E_c4d[i, j],  P_c4d[i, j]  = rc1.effective_te, rc1.pvalue
+    E_dew1[i, j], P_dew1[i, j] = rd1.effective_te, rd1.pvalue
+    E_ari5[i, j], P_ari5[i, j] = ra5.effective_te, ra5.pvalue
+    E_gcop[i, j], P_gcop[i, j] = rgc.effective_te, rgc.pvalue
+end
 
-    if rd1.pvalue <= 0.05 && rd1.effective_te > 0 && rgc.pvalue <= 0.05 && rgc.effective_te > 0
+cnt_sig(E, P) = count(i != j && P[i, j] <= 0.05 && E[i, j] > 0 for i in 1:M, j in 1:M)
+n_unc, n_c4d, n_dew1, n_ari5, n_gcop = cnt_sig(E_unc, P_unc), cnt_sig(E_c4d, P_c4d),
+                                       cnt_sig(E_dew1, P_dew1), cnt_sig(E_ari5, P_ari5),
+                                       cnt_sig(E_gcop, P_gcop)
+
+println("Significant Directed Health-Zone Edges (h = 7d, 132 ordered pairs, CircularShift(14), p <= 0.05):")
+@printf("  Unconditional Hurdle RTE (q=1.0)         : %3d / 132\n", n_unc)
+@printf("  4D Conditional RTE on NatWave (q=1.0)    : %3d / 132\n", n_c4d)
+@printf("  De-Waved 3D RTE Leave-Two-Out (q=1.0)    : %3d / 132\n", n_dew1)
+@printf("  De-Waved Arimoto-Rényi TE (q=0.5)        : %3d / 132\n", n_ari5)
+@printf("  Bin-Free Gaussian-Copula CondNat         : %3d / 132\n", n_gcop)
+@assert n_dew1 < n_unc && n_ari5 < n_unc
+
+# Build Graphs.SimpleDiGraph networks from nominal significant positive edges (p <= 0.05)
+function bdbv_sig_digraph(E, P; alpha = 0.05)
+    g = SimpleDiGraph(M)
+    ew = Dict{Tuple{Int, Int}, Float64}()
+    for i in 1:M, j in 1:M
+        i == j && continue
+        if P[i, j] <= alpha && E[i, j] > 0.0
+            add_edge!(g, i, j)
+            ew[(i, j)] = E[i, j]
+        end
+    end
+    return (g = g, edge_w = ew)
+end
+
+net_unc  = bdbv_sig_digraph(E_unc,  P_unc)
+net_dew1 = bdbv_sig_digraph(E_dew1, P_dew1)
+net_gcop = bdbv_sig_digraph(E_gcop, P_gcop)
+prov_cols = Dict("Ituri" => PAL.navy, "Nord Kivu" => PAL.teal)
+
+# Figure 2: Graphs.SimpleDiGraph Pruning — Macro-Wave Hairball vs. Local Spillover Corridors
+fig2 = Figure(size = (1020, 380))
+ax1 = Axis(fig2[1, 1])
+plot_clustered_te_network!(ax1, net_unc, bd.names, bd.parents;
+                           title = "A. Unconditional RTE ($(ne(net_unc.g)) Edges: Shared-Wave Hairball)",
+                           group_colors = prov_cols, edge_color = PAL.slate)
+ax2 = Axis(fig2[1, 2])
+plot_clustered_te_network!(ax2, net_dew1, bd.names, bd.parents;
+                           title = "B. De-Waved 3D RTE q=1 ($(ne(net_dew1.g)) Local Edges)",
+                           group_colors = prov_cols, edge_color = PAL.navy)
+ax3 = Axis(fig2[1, 3])
+plot_clustered_te_network!(ax3, net_gcop, bd.names, bd.parents;
+                           title = "C. Bin-Free GCopula CondNat ($(ne(net_gcop.g)) Local Edges)",
+                           group_colors = prov_cols, edge_color = PAL.purple)
+Label(fig2[0, 1:3], "DRC BDBV Health-Zone Graphs.SimpleDiGraph Networks (Navy = Ituri, Teal = Nord Kivu; Coral Arrows = Cross-Province)";
+      fontsize = 11.5, font = :bold)
+fig2
+```
+
+Figure 2 tells the whole story at a glance:
+
+- **Panel A (Unconditional RTE)** draws a dense web of cross-province and intra-province arrows driven largely by the shared national DRC wave.
+- **Panels B & C (Leave-Two-Out De-Waved 3D RTE and Bin-Free Gaussian-Copula)** prune synchronized national-wave artifacts by more than two-thirds, concentrating directed links onto physically coherent local corridors!
+
+## 3. Verifying Surviving Corridors & Signed Directionality (`directional_te`)
+
+Which specific corridors survive **both** overlap-free `dewaved_renyi_te` ($q = 1.0$) and bin-free `gcopula_conditional_te`—and are they **positive (`+1`, outbreak amplification)** rather than counter-phase artifacts? We check each surviving corridor with `directional_te` (the signed mid-PIT companion covered in depth in Vignette 15):
+
+```{julia}
+survivors = NamedTuple[]
+for i in 1:M, j in 1:M
+    i == j && continue
+    if P_dew1[i, j] <= 0.05 && E_dew1[i, j] > 0 && P_gcop[i, j] <= 0.05 && E_gcop[i, j] > 0
+        ux = dewaved_series(bd.Y[:, i], max.(0.0, bd.nat_daily .- bd.Y[:, i] .- bd.Y[:, j]);
+                            mode = :log_share, smooth_window = 7)
+        uy = dewaved_series(bd.Y[:, j], max.(0.0, bd.nat_daily .- bd.Y[:, i] .- bd.Y[:, j]);
+                            mode = :log_share, smooth_window = 7)
+        dr = directional_te(ux, uy; h = h_lag, surrogate = CircularShift(14), nboot = 99,
+                            rng = MersenneTwister(900 + 20i + j))
         push!(survivors, (
-            src = loc_name[top_hz[i]], psrc = loc_parent[top_hz[i]],
-            dst = loc_name[top_hz[j]], pdst = loc_parent[top_hz[j]],
-            u10 = ru.effective_te, d10 = rd1.effective_te,
-            d05 = rd5.effective_te, gc = rgc.effective_te,
+            label = "$(bd.names[i]) → $(bd.names[j])",
+            rel = bd.parents[i] == bd.parents[j] ? "intra-$(bd.parents[i])" : "$(bd.parents[i])→$(bd.parents[j])",
+            d10 = E_dew1[i, j], ari05 = E_ari5[i, j], gc = E_gcop[i, j],
+            dir = dr.direction, sgn = dr.sign,
         ))
     end
 end
-
-println("Significant Directed Health-Zone Edges (h = 7d, 132 ordered pairs, p <= 0.05):")
-@printf("  Unconditional Hurdle RTE (q=1.0)           : %3d / 132\n", n_uncond)
-@printf("  4D Conditional RTE on NatWave (q=0.5)      : %3d / 132\n", n_cond4d_q05)
-@printf("  De-Waved 3D RTE Leave-Two-Out (q=1.0)      : %3d / 132\n", n_dew_q10)
-@printf("  De-Waved 3D RTE Leave-Two-Out (q=0.5)      : %3d / 132\n", n_dew_q05)
-@printf("  Bin-Free Gaussian-Copula CondNat           : %3d / 132\n", n_gcop)
-
 sort!(survivors; by = s -> s.d10 + s.gc, rev = true)
-println("\nTop Local Corridors Surviving BOTH De-Waved 3D RTE (q=1) & Bin-Free GCopula:")
+
+println("Top Local Corridors Surviving BOTH De-Waved 3D RTE (q=1) & Bin-Free GCopula:")
 for s in survivors[1:min(8, length(survivors))]
-    same_p = s.psrc == s.pdst ? "intra-$(s.psrc)" : "$(s.psrc) -> $(s.pdst)"
-    @printf("  %-12s -> %-12s [%-24s] | d10=%+.4f | d05=%+.4f | gc=%+.4f\n",
-            s.src, s.dst, same_p, s.d10, s.d05, s.gc)
+    @printf("  %-24s [%-16s] | d10=%+.4f | ari05=%+.4f | gc=%+.4f | mid-PIT dir=%+.3f (%+d)\n",
+            s.label, s.rel, s.d10, s.ari05, s.gc, s.dir, s.sgn)
 end
 
-@assert n_dew_q10 < n_uncond
-@assert n_dew_q05 >= n_cond4d_q05
+# Figure 3: Edge Pruning Across Estimators (left) + Signed Mid-PIT Verification of Top Corridors (right)
+fig3 = Figure(size = (960, 330))
+ax1 = Axis(fig3[1, 1];
+           title = "A. Significant Edges Out of 132 Ordered Pairs (CircularShift(14), p ≤ 0.05)",
+           ylabel = "Directed Edges",
+           xticks = (1:5, ["Uncond\nq=1.0", "Cond4D\nq=1.0", "Dewav3D\nq=1.0", "Arimoto\nq=0.5", "GCopula\nCondNat"]))
+cnts = [n_unc, n_c4d, n_dew1, n_ari5, n_gcop]
+barplot!(ax1, 1:5, cnts; color = [PAL.crimson, PAL.muted, PAL.navy, PAL.teal, PAL.purple], width = 0.56)
+for (k, v) in enumerate(cnts)
+    text!(ax1, k, v + 0.8; text = string(v), fontsize = 9.0, font = :bold, align = (:center, :bottom))
+end
+ylims!(ax1, 0, maximum(cnts) * 1.22)
+
+top_s = reverse(survivors[1:min(6, length(survivors))])
+ax2 = Axis(fig3[1, 2];
+           title = "B. Consensus Corridors: De-Waved eTE & Signed Mid-PIT Direction",
+           xlabel = "Mid-PIT Directional Statistic (+ = Amplification)",
+           yticks = (1:length(top_s), [s.label for s in top_s]))
+vlines!(ax2, [0.0]; color = :black, linewidth = 1.1)
+barplot!(ax2, 1:length(top_s), [s.dir for s in top_s]; direction = :x,
+         color = [s.dir >= 0 ? PAL.teal : PAL.coral for s in top_s], width = 0.54)
+fig3
 ```
-
-Look at how cleanly the exact same package primitives solve the BDBV spillover problem:
-
-- **Unconditional RTE** lights up dozens of edges driven by the shared national DRC wave.
-- **4D Conditional RTE at $q = 0.5$** collapses toward zero edges because 54–81 discrete cells cannot support escort tail weighting on $N = 286$ days.
-- **De-Waved 3D RTE (`dewaved_renyi_te`, `leave_two_out = true`)** prunes synchronized national-wave links by more than two-thirds (`32 -> 10` at $q = 1.0$) while retaining strong tail signal on adjacent intra-province DRC corridors (`Nizi -> Lita` in Ituri and `Beni -> Mutwanga` in Nord Kivu) confirmed by bin-free **`gcopula_conditional_te`**!
-
-## Connecting to Operational Hospital Surveillance (NHS-EAD)
-
-On high-dimensional hospital systems like Bristol **NHS-EAD** (269 operational predictors, fixed 3-day reporting lag $\delta_Y = 3$), the exact same workflow applies with two small domain adaptations (already illustrated synthetically in Vignette 4):
-
-```julia
-# Operational hospital screening pattern (mode = :residual, causal_expanding = true, target_lag = 3)
-res_dew = dewaved_renyi_te(
-    predictor, ead_target, hospital_congestion_wave;
-    q = 1.0, h = 5, target_lag = 3,
-    mode = :residual, smooth_window = 5, causal_expanding = true,
-    encoder = QuantileBins(3), surrogate = CircularShift(14),
-    nboot = 100, bidirectional = true,
-)
-
-res_gc = gcopula_conditional_te(
-    predictor, ead_target, hospital_congestion_wave;
-    h = 5, target_lag = 3,
-    surrogate = CircularShift(14), nboot = 100, bidirectional = true,
-)
-```
-
-In our full 269-feature NHS-EAD benchmark (Exp 13), applying `dewaved_renyi_te` and `gcopula_conditional_te` collapsed 5/5 top winter-confounded pediatric (`BRI Children's`) A&E proxies while retaining genuine adult acute escalation triggers, and pairing lag-3-to-day-0 operational nowcasting with Ridge cut day-0 MSE by 86% while `Dewaved_RTE` won 6–10d MSE and Tail-MSE.
 
 ## Cross-Domain Epidemiological Decision Guide
 
+Synthesizing Parts I–III, the right transfer-entropy estimator depends directly on how shared macro dynamics are generated:
+
 | Surveillance Archetype | Primary Confounder | Recommended Causal Flow Estimator | Recommended Forecasting Architecture |
 |---|---|---|---|
-| **Emerging Multi-Zone Outbreak** (e.g., DRC BDBV Ebola) | Diffuse national wave + reporting backfill delays | `dewaved_renyi_te(..., mode=:log_share, smooth_window<=h, leave_two_out=true)` + `gcopula_conditional_te` | `mack_chain_ladder` / `regularized_chain_ladder` + `throughput_adjust` + `renewal_convolve` + de-waved RTE spatial coupling |
-| **Operational Hospital System** (e.g., Bristol NHS-EAD) | External winter congestion wave + fixed reporting lag $\delta_Y$ | `dewaved_renyi_te(..., mode=:residual, smooth_window<=h, causal_expanding=true, target_lag=δY)` + `gcopula_conditional_te(..., target_lag=δY)` | Lag-$\delta_Y \to 0$ operational nowcast bridge + `screen_predictors` ($q \in \{1.0, 2.0\}$) + linear `fit_ridge` extrapolation |
-| **Endemic Metapopulation** (e.g., UK Measles) | Annual seasonality + **endogenous megacity pacemakers** | **Global hierarchy:** `conditional_renyi_te(..., cal_phase; surrogate=ConditionalShuffle())` / deseasonalized `gcopula_conditional_te(..., surrogate=BlockShuffle(52))` + noise negative control; **Residual corridors:** overlap-free `dewaved_renyi_te` | Strictly nested two-stage residual Ridge (`Gravity`, `Pearson`, `Deseas_GCop`) evaluated on proper full-sample scores + descriptive tail diagnostics |
+| **Emerging Multi-Zone Outbreak** (e.g., DRC BDBV Ebola) | Diffuse national wave + reporting backfill delays | `dewaved_renyi_te(..., mode=:log_share, smooth_window<=h, leave_two_out=true)` + `gcopula_conditional_te` + `directional_te` | `mack_chain_ladder` / `regularized_chain_ladder` + `throughput_adjust` + `renewal_convolve` + de-waved RTE spatial coupling |
+| **Endemic Metapopulation** (e.g., UK Measles, Vignette 6) | Annual seasonality + **endogenous megacity pacemakers** | **Global hierarchy:** `conditional_renyi_te(..., cal_phase; surrogate=ConditionalShuffle())` / deseasonalized `gcopula_conditional_te(..., surrogate=BlockShuffle(52))` + noise negative control; **Residual corridors:** overlap-free `dewaved_renyi_te` | Strictly nested two-stage residual Ridge (`Gravity`, `Pearson`, `Deseas_GCop`) evaluated on proper full-sample scores + descriptive tail diagnostics |
+| **Delayed Sentinel Surveillance** (Vignette 4) | Shared seasonal trend + fixed reporting lag $\delta_Y$ | `screen_predictors(..., target_lag=δY)` + `dewaved_renyi_te(..., mode=:residual, causal_expanding=true, target_lag=δY)` | Lag-aligned `build_lagged_design` + regularized `fit_ridge` extrapolation + Hub proper scoring (`score_wis`, `score_energy`) |
+
+*What's next:* Parts I–III established our methods and applied them to UK measles and DRC Ebola. In **Part IV (Vignettes 8–12)**, we scale up to **Project Tycho Level 2** US surveillance across five historical epidemics—testing head-to-head when Rényi ($q \ne 1$) genuinely beats classical Shannon TE ($q = 1$) across `Graphs.jl` continental networks and strictly nested forecasting.
 
 ## References
 
 - InsightNet-US (2026). *BDBV-Modeling-Hub: 2026 DRC Bundibugyo Ebola Forecasting Challenge*. `https://github.com/InsightNet-US/BDBV-Modeling-Hub`
-- SPHERE-PPL (2026). *NHS-EAD-forecast: Bristol NHS Severe Patient Harm Forecasting Contest*. `https://github.com/SPHERE-PPL/NHS-EAD-forecast`
 - Grenfell, B. T., Bjørnstad, O. N., & Kappey, J. (2001). Travelling waves and spatial hierarchies in measles epidemics. *Nature*, 414, 716–723.
+- Ince, R. A. A., et al. (2017). A statistical framework for neuroimaging data analysis based on mutual information estimated via a Gaussian copula. *Human Brain Mapping*, 38(3), 1541–1573.

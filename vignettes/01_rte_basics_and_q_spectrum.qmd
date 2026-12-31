@@ -1,6 +1,6 @@
 ---
 title: "1. Rényi Transfer Entropy Basics & the q-Spectrum"
-subtitle: "Escort-distribution tail weighting, discretization encoders, and lag scanning in RenyiTransferEntropy.jl"
+subtitle: "Escort-distribution tail weighting, leak-free discretization encoders, and lag scanning in RenyiTransferEntropy.jl"
 engine: julia
 ---
 
@@ -10,7 +10,7 @@ Standard **Shannon Transfer Entropy** ($q = 1$) measures how much knowing the pa
 
 $$T^{S}_{X \to Y}(h) = H(Y_{t+h} \mid Y_t^{(k)}) - H(Y_{t+h} \mid Y_t^{(k)}, X_t^{(l)}).$$
 
-In infectious disease surveillance, however, the most consequential events often sit in the **distribution tails**: sudden importation bursts, climate anomalies crossing a transmission threshold, or abrupt hospital surges. **Rényi Transfer Entropy (RTE)** of order $q > 0$ (Jizba, Kleinert & Shefaat 2012) replaces Shannon entropy with Rényi entropy $H_q(P) = \frac{1}{1-q}\log_2 \sum_i p_i^q$, equivalently reweighting states through the **escort distribution** $\phi_q(i) = p_i^q / \sum_j p_j^q$:
+In infectious disease surveillance, however, the most consequential transitions often sit in the **distribution tails**: sudden importation bursts, climate anomalies crossing a transmission threshold, or abrupt epidemic onset. **Rényi Transfer Entropy (RTE)** of order $q > 0$ (Jizba, Kleinert & Shefaat 2012) replaces Shannon entropy with Rényi entropy $H_q(P) = \frac{1}{1-q}\log_2 \sum_i p_i^q$, equivalently reweighting states through the **escort distribution** $\phi_q(i) = p_i^q / \sum_j p_j^q$:
 
 - **$q < 1$ (e.g., $q = 0.5$):** amplifies rare, extreme tail states (outbreak onset, threshold forcing, re-introductions).
 - **$q = 1$ (Shannon limit):** weights states proportionally to their probability.
@@ -20,17 +20,21 @@ Because finite-sample plug-in transfer entropy carries positive bias even for in
 
 $$\mathrm{eTE}_q(X \to Y) = T^R_q(X \to Y) - \overline{T}^{R,\text{surr}}_q(X^{\text{surr}} \to Y),$$
 
-together with surrogate $z$-scores, empirical $p$-values, and optional bidirectional **net effective flow** $\mathrm{Net} = \mathrm{eTE}(X \to Y) - \mathrm{eTE}(Y \to X)$. Note that unlike Shannon TE, raw Rényi TE for $q \ne 1$ can occasionally be negative when conditioning shifts probability mass away from rare tail states—`TEResult.negative_warning` flags this automatically.
+together with surrogate $z$-scores, empirical $p$-values, and optional bidirectional **net effective flow** $\mathrm{Net} = \mathrm{eTE}(X \to Y) - \mathrm{eTE}(Y \to X)$. Unlike Shannon TE, raw Jizba–Kleinert–Shefaat Rényi TE for $q \ne 1$ can occasionally be negative when conditioning shifts probability mass away from rare tail states—`TEResult.negative_warning` flags this automatically (and Vignette 15 introduces the strictly non-negative Arimoto–Rényi counterpart).
 
 ## First Example: Nonlinear Climate Forcing in a Stochastic TSIR Epidemic
 
-We start with `simulate_forced_tsir`, which generates a stochastic discrete-time epidemic whose transmission rate responds nonlinearly (a hump-shaped thermal optimum, `forcing = :hump`) to a weakly autocorrelated meteorological anomaly `M` at an exact biological lag of `4` weeks. Linear correlation struggles with symmetric quadratic humps, whereas RTE detects nonlinear dependence cleanly.
+We start with `simulate_forced_tsir`, which generates a stochastic discrete-time epidemic whose transmission rate responds nonlinearly (a symmetric hump-shaped thermal optimum, `forcing = :hump`) to a weakly autocorrelated meteorological anomaly `M` at an exact biological lag of `4` weeks. Linear correlation struggles with symmetric quadratic humps, whereas RTE detects nonlinear dependence cleanly. We also inspect `renyi_entropy` directly to see how $H_q(P)$ decreases monotonically with $q$ on a skewed state distribution:
 
 ```{julia}
-using Printf
-using Random
-using Statistics
-using RenyiTransferEntropy
+include("tycho_helpers.jl")
+set_tycho_theme!()
+
+# Quick check of Rényi entropy monotonicity on a skewed 3-state distribution (rare tail state = 10%)
+counts_demo = [50, 400, 50]
+for q in (0.25, 0.5, 1.0, 2.0)
+    @printf("Skewed 3-state Rényi entropy H_{%.2f} = %.4f bits\n", q, renyi_entropy(counts_demo, 500, q))
+end
 
 sim = simulate_forced_tsir(nweeks = 520, lag = 4, forcing = :hump, strength = 0.55, seed = 42)
 x = sim.covariate
@@ -38,19 +42,17 @@ y = growth_rate(sim.cases) # log(I_t + 1) - log(I_{t-1} + 1)
 
 # Lag-4 linear Pearson correlation misses the symmetric hump-shaped optimum
 r_lin = cor(x[1:(end - 4)], y[5:end])
-@printf("Lag-4 Pearson correlation r(M_{t-4}, Δlog I_t) = %+.4f\n", r_lin)
+@printf("\nLag-4 Pearson correlation r(M_{t-4}, Δlog I_t) = %+.4f\n", r_lin)
 
 # Bidirectional Shannon TE (q = 1.0) at h = 4 with CircularShift surrogates
-rng = MersenneTwister(101)
 res = renyi_te(
     x, y;
-    q = 1.0,
-    h = 4,
+    q = 1.0, h = 4,
     encoder = QuantileBins(3),
     surrogate = CircularShift(14),
     nboot = 120,
     bidirectional = true,
-    rng = rng,
+    rng = MersenneTwister(101),
 )
 println(res)
 @assert res.pvalue < 0.05 && res.net_effective_te > 0.0
@@ -58,88 +60,73 @@ println(res)
 
 Even though the lag-4 linear correlation is near zero, `renyi_te` recovers strong, statistically significant forward flow $M \to \Delta \log I$ (`net_effective_te > 0`) while the reverse direction $I \to M$ remains consistent with noise.
 
-## Scanning the Rényi $q$-Spectrum: Threshold Tail vs. Bulk Forcing
+## Scanning the Rényi $q$-Spectrum & Recovering the True Biological Lag
 
-To see how $q < 1$ sharpens extreme-event triggers, compare a **threshold tail-forced** epidemic (`forcing = :threshold_tail`, where forcing fires only when $M_{t-4} > 1.45$) across $q \in [0.25, 2.0]$ using `scan_q`:
+To see how $q < 1$ sharpens extreme-event triggers—and how `scan_lag` / `scan_qh` pinpoint unknown delays—we run `scan_q` on a **threshold tail-forced** epidemic (`forcing = :threshold_tail`, where forcing fires only when $M_{t-4} > 1.45$) alongside a 2D `scan_qh` surface on the hump-forced epidemic:
 
 ```{julia}
 sim_tail = simulate_forced_tsir(nweeks = 520, lag = 4, forcing = :threshold_tail, strength = 0.65, seed = 7)
-xt = sim_tail.covariate
-yt = growth_rate(sim_tail.cases)
+xt, yt = sim_tail.covariate, growth_rate(sim_tail.cases)
 
 qs = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0]
 q_scan = scan_q(
     xt, yt;
-    qs = qs,
-    h = 4,
+    qs = qs, h = 4,
     encoder = QuantileBins([0.10, 0.90]), # tail-focused 3-state encoding
     surrogate = CircularShift(14),
-    nboot = 100,
-    rng = MersenneTwister(202),
+    nboot = 100, rng = MersenneTwister(202),
 )
 
-println("  q    |   Raw TE |   Eff TE |   z-score | p-value | NegWarn")
-println("-------+----------+----------+-----------+---------+--------")
-for r in q_scan
-    @printf(" %5.2f | %8.4f | %8.4f | %9.2f |  %.4f | %s\n",
-            r.q, r.te, r.effective_te, r.zscore, r.pvalue, r.negative_warning)
-end
-```
-
-Notice two practical lessons of the $q$-spectrum:
-
-1. **Raw & effective RTE magnitudes increase for $q < 1$** on tail-triggered forcing because the escort weights accentuate transitions entering the top decile.
-2. **Finite-sample variance also grows as $q \to 0$**, so $z$-scores often peak around $q \in [0.5, 1.0]$ on moderate sample sizes ($N \approx 300\text{--}500$), whereas $q \in [1.5, 2.0]$ stabilizes estimates on noisy high-dimensional operational predictors (see Vignette 4).
-
-## Recovering the True Biological Lag with `scan_lag` and `scan_qh`
-
-When the causal delay between an environmental driver and epidemic response is unknown, `scan_lag` and `scan_qh` map out the full $(q, h)$ profile:
-
-```{julia}
 lag_scan = scan_lag(
     x, y;
-    hs = 1:8,
-    q = 1.0,
+    hs = 1:8, q = 1.0,
     encoder = QuantileBins(3),
     surrogate = CircularShift(14),
-    nboot = 80,
-    rng = MersenneTwister(303),
+    nboot = 80, rng = MersenneTwister(303),
 )
+best_lag = lag_scan[argmax([r.effective_te for r in lag_scan])].h
+@printf("Peak effective TE on hump-forced TSIR recovered at lag h = %d (true lag = %d)\n", best_lag, sim.true_lag)
+@assert best_lag == sim.true_lag
 
-println(" Lag h |   Eff TE |   z-score | p-value")
-println("-------+----------+-----------+--------")
-for r in lag_scan
-    marker = r.h == sim.true_lag ? "  <-- true lag" : ""
-    @printf("   %2d  | %8.4f | %9.2f |  %.4f%s\n",
-            r.h, r.effective_te, r.zscore, r.pvalue, marker)
-end
-
-best_idx = argmax([r.effective_te for r in lag_scan])
-println("\nPeak effective TE recovered at lag h = ", lag_scan[best_idx].h)
-@assert lag_scan[best_idx].h == sim.true_lag
-```
-
-We can also compute a 2D `QHProfile` surface across both orders and lags in one call:
-
-```{julia}
 prof = scan_qh(
     x, y;
-    qs = [0.5, 1.0, 2.0],
-    hs = 2:6,
+    qs = [0.5, 0.75, 1.0, 1.5, 2.0], hs = 1:8,
     encoder = QuantileBins(3),
     surrogate = CircularShift(14),
-    nboot = 60,
-    rng = MersenneTwister(404),
+    nboot = 60, rng = MersenneTwister(404),
 )
 
-println("Effective TE surface (rows = q ∈ $(prof.qs), cols = h ∈ $(prof.hs)):")
-for (iq, q) in enumerate(prof.qs)
-    row_str = join([@sprintf("%+.4f", prof.effective_te[iq, ih]) for ih in eachindex(prof.hs)], "  ")
-    @printf("  q = %.1f : %s\n", q, row_str)
+# Figure 1: Threshold-tail q-spectrum (left) + 2D (q, h) surface on hump-forced TSIR (right)
+fig1 = Figure(size = (960, 360))
+
+ax1 = Axis(fig1[1, 1];
+           title = "A. Threshold-Tail Forcing: Effective RTE Across Order q",
+           xlabel = "Rényi Order q", ylabel = "Effective RTE (bits)")
+effs_q = [r.effective_te for r in q_scan]
+zs_q   = [r.zscore for r in q_scan]
+vlines!(ax1, [1.0]; color = PAL.muted, linestyle = :dash)
+lines!(ax1, qs, effs_q; color = PAL.navy, linewidth = 2.4, label = "Effective RTE (bits)")
+scatter!(ax1, qs, effs_q; color = [r.pvalue <= 0.05 ? PAL.coral : PAL.muted for r in q_scan], markersize = 10)
+for (q, e, z) in zip(qs, effs_q, zs_q)
+    text!(ax1, q, e + 0.008; text = @sprintf("z=%.1f", z), fontsize = 8.0, align = (:center, :bottom))
 end
+ylims!(ax1, min(0.0, minimum(effs_q)) - 0.01, maximum(effs_q) * 1.25)
+
+ax2 = Axis(fig1[1, 2];
+           title = "B. 2D (q, h) Profile on Hump-Forced TSIR (True Lag h = 4)",
+           xlabel = "Forecast Lag h (weeks)", ylabel = "Rényi Order q",
+           xticks = prof.hs, yticks = (1:length(prof.qs), [@sprintf("%.2f", q) for q in prof.qs]))
+hm = heatmap!(ax2, prof.hs, 1:length(prof.qs), prof.effective_te'; colormap = :viridis)
+Colorbar(fig1[1, 3], hm; label = "Effective RTE (bits)")
+fig1
 ```
 
-## Choosing an Encoder for Epidemiological Data
+Two practical lessons jump out of Figure 1:
+
+1. **Raw and effective RTE magnitudes rise for $q < 1$** on tail-triggered forcing because the escort weights accentuate transitions entering the top decile, while finite-sample variance also grows as $q \to 0$—making $q \in [0.5, 1.0]$ and $q \in [1.5, 2.0]$ complementary diagnostics.
+2. **The $(q, h)$ surface peaks sharply at the true biological delay $h = 4$ weeks** across every Rényi order, demonstrating that lag localization is robust to $q$.
+
+## Choosing an Encoder & Leak-Free Train/Test Discretization
 
 `RenyiTransferEntropy.jl` ships with five lightweight encoders tailored to real surveillance series:
 
@@ -147,42 +134,55 @@ end
 |---|---|---|
 | `QuantileBins(3)` | Balanced general-purpose continuous series (anomalies, growth rates) | 3 equiprobable bins |
 | `QuantileBins([0.05, 0.95])` | Extreme tail-vs-bulk contrast (`RTransferEntropy` convention) | 3 tail-focused bins |
-| `HurdleBins(2)` | Zero-inflated case counts with fadeouts (`0` gets its own state `1`, positives split into 2 quantile bins) | 3 states |
+| `HurdleBins(2)` | Zero-inflated case counts with fadeouts (`0` gets state `1`, positives split into 2 quantile bins) | 3 states |
 | `UniformBins(3)` | Bounded indices with meaningful fixed intervals | 3 equal-width bins |
 | `OrdinalPattern(3, 1)` | Rank-order dynamics invariant to monotone transforms (Bandt–Pompe) | up to $3! = 6$ states |
 
-Let's compare encoders on a zero-inflated two-patch outbreak (`simulate_two_patch_epidemic`):
+In forecasting pipelines, bin boundaries must be fitted on training data only to prevent lookahead leakage; `fit_edges` and `apply_edges` decouple edge estimation from encoding. Below we verify leak-free encoding and compare all four encoders on a zero-inflated two-patch outbreak (`simulate_two_patch_epidemic`):
 
 ```{julia}
 tp = simulate_two_patch_epidemic(ndays = 300, lag = 5, coupling = 0.14, seed = 19)
+
+# Leak-free discretization: fit quantile edges on training days 1..200, apply to held-out 201..300
+edges_tr = fit_edges(QuantileBins(3), tp.patchA[1:200])
+s_test   = apply_edges(edges_tr, tp.patchA[201:300])
+@printf("Leak-free train-fitted edges = %s | held-out state counts = %s\n",
+        string(round.(edges_tr; digits = 1)), string([count(==(k), s_test) for k in 1:3]))
+
 encoders = [
-    ("QuantileBins(3)", QuantileBins(3)),
-    ("HurdleBins(2)",   HurdleBins(2)),
-    ("UniformBins(3)",  UniformBins(3)),
+    ("QuantileBins(3)",   QuantileBins(3)),
+    ("HurdleBins(2)",     HurdleBins(2)),
+    ("UniformBins(3)",    UniformBins(3)),
     ("OrdinalPattern(3)", OrdinalPattern(3, 1)),
 ]
+enc_res = [renyi_te(tp.patchA, tp.patchB; q = 1.0, h = 5, encoder = enc,
+                    surrogate = CircularShift(14), nboot = 80,
+                    bidirectional = true, rng = MersenneTwister(505)) for (_, enc) in encoders]
 
-println("Encoder             |   Eff TE |   z-score | p-value | Net Flow")
-println("--------------------+----------+-----------+---------+---------")
-for (label, enc) in encoders
-    r = renyi_te(
-        tp.patchA, tp.patchB;
-        q = 1.0, h = 5, encoder = enc,
-        surrogate = CircularShift(14), nboot = 80,
-        bidirectional = true, rng = MersenneTwister(505),
-    )
-    @printf("%-19s | %8.4f | %9.2f |  %.4f | %+8.4f\n",
-            label, r.effective_te, r.zscore, r.pvalue, r.net_effective_te)
-end
+# Figure 2: Zero-inflated two-patch outbreak (left) + Encoder performance comparison (right)
+fig2 = Figure(size = (960, 340))
+ax1 = Axis(fig2[1, 1];
+           title = "A. Zero-Inflated Two-Patch Outbreak (Patch A → Patch B, Lag 5d)",
+           xlabel = "Day", ylabel = "Daily Cases")
+lines!(ax1, 1:length(tp.patchA), tp.patchA; color = PAL.navy, linewidth = 1.8, label = "Patch A (Source)")
+lines!(ax1, 1:length(tp.patchB), tp.patchB; color = PAL.coral, linewidth = 1.8, label = "Patch B (Target)")
+axislegend(ax1; position = :rt)
+
+ax2 = Axis(fig2[1, 2];
+           title = "B. Effective & Net TE by Encoder (h = 5d)",
+           ylabel = "Bits",
+           xticks = (1:length(encoders), [e[1] for e in encoders]),
+           xticklabelrotation = 0.22)
+hlines!(ax2, [0.0]; color = :black, linewidth = 1.0, linestyle = :dash)
+ef_v  = [r.effective_te for r in enc_res]
+net_v = [r.net_effective_te for r in enc_res]
+barplot!(ax2, (1:4) .- 0.18, ef_v;  width = 0.34, color = PAL.navy, label = "Forward eTE (A→B)")
+barplot!(ax2, (1:4) .+ 0.18, net_v; width = 0.34, color = PAL.teal, label = "Net Flow (A→B − B→A)")
+axislegend(ax2; position = :rt)
+fig2
 ```
 
-```julia
-# Optional visualization with Plots.jl:
-using Plots
-heatmap(prof.hs, prof.qs, prof.effective_te;
-        xlabel = "Lag h (weeks)", ylabel = "Rényi order q",
-        title = "Effective Rényi TE Surface (TSIR Hump Forcing)")
-```
+*What's next:* Real surveillance series rarely sit on a stationary baseline—almost every respiratory and vector-borne pathogen oscillates on an annual cycle alongside climate drivers. In **Vignette 2**, we see why naive shuffles fail catastrophically under shared seasonality and how calendar-locked surrogates restore null calibration.
 
 ## References
 

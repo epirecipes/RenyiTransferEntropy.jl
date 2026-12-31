@@ -27,18 +27,6 @@ set_tycho_theme!()
 
 refdir = normpath(joinpath(@__DIR__, "..", "test", "r_comparison"))
 
-function read_ref_csv(path::AbstractString)
-    lines = filter(!isempty, readlines(path))
-    hdr = String.(split(lines[1], ','))
-    cols = Dict(h => String[] for h in hdr)
-    for line in lines[2:end]
-        for (h, v) in zip(hdr, split(line, ','))
-            push!(cols[h], String(v))
-        end
-    end
-    return cols, length(lines) - 1
-end
-
 ser_ref, _ = read_ref_csv(joinpath(refdir, "ref_series.csv"))
 bct_seqs, _ = read_ref_csv(joinpath(refdir, "ref_bct_seqs.csv"))
 bct_ref, n_cfg = read_ref_csv(joinpath(refdir, "ref_bct_exact.csv"))
@@ -376,6 +364,8 @@ fig5
 | **Discrete Rényi TE ($q \ne 1$ or $q = 1$) at fixed lag $(k, l)$** | `te_uncertainty(...; interval=:auto)` (uses `:pivotal`) | Corrects upward finite-sample histogram bias across $q < 1$, $q = 1$, and $q > 1$ |
 | **Unknown/variable Markov memory or surrogate-free edge Bayes factors** | `bct_te_uncertainty(...; max_lag=2..3)` | Integrates over all variable-depth context trees analytically, uses disjoint $X$-inclusion `log_bf10` ($\to -\infty$ under every null) and leaf-invariant Arimoto conditional entropy for $q \ne 1$, matches CRAN `BCT 1.3` CTW logML to $\le 11$ ULP |
 | **Continuous / deseasonalized pairwise networks & PIP-weighted forecasting** | `gcopula_te_uncertainty` (`ci_bca`, `ci_fisher`, `pip`) & `pairwise_te_uncertainty` | Fast, bin-free, exact Ince (2017) digamma bias + Bartlett $N_{\text{eff}}$ + leave-one-season-block-out Block-BCa |
+
+*What's next:* Even with exact uncertainty bounds, classical Jizba–Kleinert–Shefaat Rényi TE can drift away from zero under conditional independence at $q \ne 1$, and standard TE is unsigned (it reports bits, not upward vs. downward direction). **Vignette 15** closes the series with **Arimoto–Rényi TE**, exceedance threshold profiles, signed mid-PIT companions, and the exact order-2 spherical Bayes-risk bridge.
 
 ## References
 

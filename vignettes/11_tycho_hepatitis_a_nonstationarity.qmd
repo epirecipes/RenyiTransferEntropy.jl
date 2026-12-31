@@ -348,6 +348,8 @@ fig6
 2. **Bulk Rényi ($q = 1.5\text{–}2.0$) Beats Shannon ($q = 1.0$) on Slow Waves:** Scanning $q > 1$ boosts BH-FDR discovery from `204/380` (Shannon) to `249/380` ($q = 2.0$) and strengthens `CondPhase` and `Dewaved` geographic distance decay.
 3. **Retrospective Coupling $\ne$ Stationary Forecastability:** Always run an **epoch-stationarity check** (`TE_train` vs. `TE_test`: here $r = +0.125$ and only `16.7%` top-3 neighbor overlap!) before deploying static spatial predictors—and note that naive short rolling windows (`260` weeks) also pay a steep variance penalty (`+10.8%`), confirming that a parsimonious full-sample `AR_Seasonal` baseline stays hard to beat once regional transmission networks rewire.
 
+*What's next:* To stress-test our entire surrogate and conditioning toolkit on real concurrent epidemics with shared school-term seasonality, **Vignette 12** runs a **12-city × 4-pathogen falsification study** and synthesizes the Project Tycho Rényi vs. Shannon guidelines.
+
 ## References
 
 - van Panhuis, W. G., et al. (2018). Project Tycho 2.0 (Level 2 v1.1.0, CC-BY-4.0). *Zenodo* `https://doi.org/10.5281/zenodo.12608994`

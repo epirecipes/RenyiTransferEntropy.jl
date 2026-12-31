@@ -339,6 +339,8 @@ fig6
 2. **Where Rényi ($q > 1$) Beats Shannon ($q = 1$):** Because polio has 28% zero winter weeks, bulk-weighted Rényi **$q = 2.0$** outperforms Shannon ($q = 1.0$) on *both* spatial network localization (`Dewaved q=2.0`: `r = -0.59` & **6.6×** Near/Far vs. Shannon's `-0.51` & `5.4×`) **and** strictly nested forecasting (`Dewaved_q20`: **`-24.7%`**, Tail `-36.6%` at $h=4$w vs. Shannon `Dewaved_q10` `-21.2%`, Tail `-31.4%`)!
 3. **Largest Forecasting Gain in the Archive:** Interstate TE predictors slash held-out 4-week LogMSE by **`-25.8%`** (`Deseas_GCop`) and **`-24.7%`** (`Dewaved_q20`), cutting epidemic-peak `Tail-MSE` by `37%–39%` during the historic 1952 US polio epidemic!
 
+*What's next:* US poliomyelitis spread largely along contiguous geographic corridors. What happens when a respiratory pathogen jumps across **long-distance metropolitan air hubs**? **Vignette 9** turns to the **122-Cities Pneumonia & Influenza** mortality panel, where nearest-neighbor geography fails and both ends of the Rényi $q$-spectrum ($q = 2.0$ and $q = 0.5$) outperform Shannon TE.
+
 ## References
 
 - van Panhuis, W. G., et al. (2018). Project Tycho 2.0 (Level 2 v1.1.0, CC-BY-4.0). *Zenodo* `https://doi.org/10.5281/zenodo.12608994`

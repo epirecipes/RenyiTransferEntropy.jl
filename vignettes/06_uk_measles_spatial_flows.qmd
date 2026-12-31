@@ -1,6 +1,6 @@
 ---
-title: "6. Pre-Vaccination UK Measles: Spatial Flows, CCS Hierarchy & Forecasting"
-subtitle: "CCS hub asymmetry, population-noise negative control, calendar-phase vs. aggregate-sum conditioning, and strictly nested 1959–1965 spatial forecasting on panelPomp::uk_measles"
+title: "6. Pre-Vaccination UK Measles: Spatial Flows, Graphs.jl Network & Forecasting"
+subtitle: "CCS hub asymmetry, England & Wales Graphs.SimpleDiGraph causal maps, population-noise negative control, and strictly nested 1959–1965 forecasting on panelPomp::uk_measles"
 engine: julia
 ---
 
@@ -10,155 +10,39 @@ Before routine vaccination began in 1968, weekly measles notifications across En
 
 1. **Critical Community Size (CCS $\approx 250{,}000\text{--}300{,}000$):** Major urban hubs above the CCS sustained endemic transmission continuously, whereas smaller below-CCS towns repeatedly faded out to zero cases and depended on re-introduction.
 2. **Synchronized Seasonality & Pacemaker Bias:** School-term seasonal forcing synchronized cities across England and Wales, while the largest megacities contributed heavily to the 362-location aggregate biennial wave. Conditioning on an endogenous aggregate sum can therefore attenuate hub-to-satellite flow (mediator bias), whereas conditioning on **exogenous annual calendar phase** preserves the macro hierarchy.
-3. **Important Methodological Controls:** Because large cities also have lower relative demographic/observation noise and far fewer zeros than small towns, a naive Hub $\to$ Satellite TE asymmetry could partly arise from **signal-to-noise asymmetry alone**. In this vignette we therefore pair the real `uk_measles` analysis with:
-   - exact **calendar-aligned (`BlockShuffle(52)`)** and **stratified (`ConditionalShuffle()`)** surrogate nulls + **Benjamini–Hochberg FDR** multiplicity control;
+3. **Methodological Controls:** Because large cities also have lower relative demographic/observation noise and far fewer zeros than small towns, a naive Hub $\to$ Satellite TE asymmetry could partly arise from **signal-to-noise asymmetry alone**. We therefore pair the real `uk_measles` analysis with:
+   - exact **calendar-aligned (`BlockShuffle(52)`)** and **stratified (`ConditionalShuffle()`)** surrogate nulls + **`adjust_pvalues(...; method=:bh)`** FDR control;
    - a **population-scaled uncoupled negative control** (zero inter-city coupling, shared seasonal forcing only); and
    - **strictly nested internal validation** (`1:626` inner train $\to$ `627:782` inner validation $\to$ `1959–1965` held-out test) with training-only demographic metadata.
 
-## Loading & Verifying the Real `panelPomp::uk_measles` Panel
+## 1. Loading the Real `panelPomp::uk_measles` Panel
 
-We load the self-contained 16-city panel exported from `panelPomp::uk_measles` (`vignettes/data/uk_measles_16city.csv` and `uk_measles_16city_meta.csv`, spanning all 1,108 consecutive weeks from `1944-01-07` to `1965-03-26`, plus the 362-location England & Wales panel aggregate) and enforce strict schema and 7-day calendar spacing checks across 6 Above-CCS hubs and 10 Below-CCS satellites (240 ordered pairs):
+We load the self-contained 16-city panel (`1944-01-07` to `1965-03-26`, 1,108 consecutive weeks across 6 Above-CCS hubs and 10 Below-CCS satellites; 240 ordered pairs):
 
 ```{julia}
-using Dates
-using Printf
-using Random
-using Statistics
-using RenyiTransferEntropy
+include("tycho_helpers.jl")
+set_tycho_theme!()
 
-function parse_csv_line(line::AbstractString)
-    fields = String[]; buf = IOBuffer(); in_quotes = false
-    for c in line
-        if c == '"'
-            in_quotes = !in_quotes
-        elseif c == ',' && !in_quotes
-            push!(fields, String(take!(buf)))
-        else
-            write(buf, c)
-        end
-    end
-    push!(fields, String(take!(buf)))
-    return fields
-end
+uk = load_uk_measles_panel()
+T, M = size(uk.Y)
+pops_for_cutoff(max_yr::Int) = max_yr <= 1955 ? uk.pop_le1955 : (max_yr <= 1958 ? uk.pop_le1958 : uk.pops_full)
 
-function haversine_km(lon1, lat1, lon2, lat2)
-    R = 6371.0
-    dlat = deg2rad(lat2 - lat1); dlon = deg2rad(lon2 - lon1)
-    a = sin(dlat / 2)^2 + cos(deg2rad(lat1)) * cos(deg2rad(lat2)) * sin(dlon / 2)^2
-    return 2R * asin(min(1.0, sqrt(a)))
-end
-
-# Exact average-rank Spearman correlation (stdlib-only, proper tie handling)
-function average_ranks(v::AbstractVector{Float64})
-    m = length(v)
-    ord = sortperm(v)
-    r = Vector{Float64}(undef, m)
-    i = 1
-    while i <= m
-        j = i
-        while j < m && v[ord[j + 1]] == v[ord[i]]
-            j += 1
-        end
-        avg = 0.5 * (i + j)
-        for k in i:j
-            r[ord[k]] = avg
-        end
-        i = j + 1
-    end
-    return r
-end
-
-function spearman_r(a::AbstractVector{<:Real}, b::AbstractVector{<:Real})
-    idx = [i for i in eachindex(a) if isfinite(a[i]) && isfinite(b[i])]
-    length(idx) < 4 && return NaN
-    return cor(average_ranks(Float64.(a[idx])), average_ranks(Float64.(b[idx])))
-end
-
-# Benjamini-Hochberg FDR adjusted q-values
-function bh_fdr(pvals::AbstractVector{Float64})
-    m = length(pvals)
-    ord = sortperm(pvals)
-    q = Vector{Float64}(undef, m)
-    running = 1.0
-    for rank in m:-1:1
-        idx = ord[rank]
-        running = min(running, pvals[idx] * m / rank)
-        q[idx] = running
-    end
-    return q
-end
-
-vdata_dir = joinpath(@__DIR__, "data")
-
-# 1. Load city metadata (coordinates + strictly cutoff-scoped demographic means)
-cities = String[]
-is_hub = Bool[]
-coords = Tuple{Float64, Float64}[]
-pop_le1955 = Float64[]
-pop_le1958 = Float64[]
-pops_full  = Float64[]
-
-open(joinpath(vdata_dir, "uk_measles_16city_meta.csv")) do io
-    readline(io)
-    for line in eachline(io)
-        isempty(line) && continue
-        f = parse_csv_line(line)
-        push!(cities, f[1])
-        push!(is_hub, parse(Int, f[2]) == 1)
-        push!(coords, (parse(Float64, f[3]), parse(Float64, f[4])))
-        push!(pop_le1955, parse(Float64, f[5]))
-        push!(pop_le1958, parse(Float64, f[6]))
-        push!(pops_full,  parse(Float64, f[7]))
-    end
-end
-M = length(cities)
-pops_for_cutoff(max_yr::Int) = max_yr <= 1955 ? pop_le1955 : (max_yr <= 1958 ? pop_le1958 : pops_full)
-
-# 2. Load weekly case matrix Y and 362-location panel aggregate (with strict integrity checks)
-dates = Date[]
-panel_agg = Float64[]
-rows_Y = Vector{Float64}[]
-open(joinpath(vdata_dir, "uk_measles_16city.csv")) do io
-    hdr = parse_csv_line(readline(io))
-    @assert hdr[3:end] == cities "Header city order mismatch"
-    for line in eachline(io)
-        isempty(line) && continue
-        f = parse_csv_line(line)
-        push!(dates, Date(f[1]))
-        push!(panel_agg, parse(Float64, f[2]))
-        push!(rows_Y, [parse(Float64, f[2 + j]) for j in 1:M])
-    end
-end
-
-T = length(dates)
-@assert all(dates[t] - dates[t - 1] == Day(7) for t in 2:T) "Expected exact 7-day spacing"
-Y = [rows_Y[t][j] for t in 1:T, j in 1:M]
-@assert all(isfinite, Y) && all(isfinite, panel_agg)
-
-D_km = [i == j ? 0.0 : haversine_km(coords[i]..., coords[j]...) for i in 1:M, j in 1:M]
-
-hub_fade = 100 * mean(Y[:, is_hub] .== 0.0)
-sat_fade = 100 * mean(Y[:, .!is_hub] .== 0.0)
-println("Loaded UK Measles panel: $T weeks ($(first(dates)) to $(last(dates))), $M cities")
-@printf("Fadeout fraction (zero-case weeks): Hubs = %.1f%%  vs.  Satellites = %.1f%%\n", hub_fade, sat_fade)
+hub_fade = 100 * mean(uk.Y[:, uk.is_hub] .== 0.0)
+sat_fade = 100 * mean(uk.Y[:, .!uk.is_hub] .== 0.0)
+println("Loaded UK Measles panel: $T weeks ($(first(uk.dates)) to $(last(uk.dates))), $M cities")
+@printf("Fadeout fraction (zero-case weeks): Above-CCS Hubs = %.1f%%  vs.  Below-CCS Satellites = %.1f%%\n",
+        hub_fade, sat_fade)
 @assert hub_fade < 5.0 && sat_fade > 20.0
 ```
 
-## Part A: Calendar-Accurate Conditioning, Matched Factorials & Multiplicity Control ($h = 2$ Weeks)
+## 2. Calendar-Accurate Conditioning, Matched Factorials & England–Wales `Graphs.jl` Maps ($h = 2$ Weeks)
 
-To avoid conflating Rényi order, discretization, smoothing overlap, and conditioning—and to eliminate the calendar drift of `period = 52.0`—we:
-
-1. Compute 4-bin **annual calendar phase** directly from `dayofyear(dates)` (four equal quarters of the civil year, with zero drift across 21 years) and use exact solar weeks `P_yr = 365.25 / 7.0` for Fourier deseasonalization.
-2. Enforce **`smooth_window = 2 <= h = 2`** in `dewaved_renyi_te` so source and target smoothing windows **never overlap**.
-3. Use **`ConditionalShuffle()`** for `q = 2.0` and conditional discrete estimators, and calendar-aligned **`BlockShuffle(52)`** for continuous deseasonalized/conditional Gaussian-copula estimators (`nboot = 199` draws + **Benjamini–Hochberg FDR** $q \le 0.05$).
-4. Include a **matched-representation comparison** (`Uncond_GCopula` vs. `DeseasLog_GCopula` vs. `GCopula_CondAgg`, all at the exact same continuous rank-normal representation!) alongside discrete hurdle RTE (`Uncond_RTE_q20` vs. `CondCalPhase_q20` vs. `Dewaved_RTE_q10`).
+To avoid conflating Rényi order, discretization, smoothing overlap, and conditioning—and to eliminate the calendar drift of `period = 52.0`—we compute 4-bin annual calendar phase directly from `dayofyear`, use exact solar weeks `TYCHO_P_YR = 365.25 / 7.0`, enforce **`smooth_window = 2 <= h = 2`** in `dewaved_renyi_te`, and apply `adjust_pvalues(...; method = :bh)` across all 240 ordered city pairs:
 
 ```{julia}
 h_gen = 2
 nboot = 199
-P_yr = 365.25 / 7.0
-cal_phase4 = [clamp(floor(Int, (dayofyear(dt) - 1) / (366.0 / 4.0)) + 1, 1, 4) for dt in dates]
-Y_deseas = hcat([seasonal_anomaly(log1p.(Y[:, j]); period = P_yr, harmonics = 2) for j in 1:M]...)
+Y_deseas = hcat([seasonal_anomaly(uk.L[:, j]; period = TYCHO_P_YR, harmonics = 2) for j in 1:M]...)
 
 names_est = [
     "Uncond_RTE_q20",
@@ -174,26 +58,21 @@ P_mats = Dict(k => ones(Float64, M, M)  for k in names_est)
 for i in 1:M, j in 1:M
     i == j && continue
     rng = MersenneTwister(10_000 + 100 * i + j)
-    x, y = Y[:, i], Y[:, j]
-    z_l2o = max.(0.0, panel_agg .- x .- y)
+    x, y = uk.Y[:, i], uk.Y[:, j]
+    z_l2o = max.(0.0, uk.panel_agg .- x .- y)
 
-    # Discrete hurdle RTE (q = 2.0) with calibrated ConditionalShuffle() null
     r_u20 = renyi_te(x, y; q = 2.0, h = h_gen, encoder = HurdleBins(2),
                      surrogate = ConditionalShuffle(), nboot = nboot, rng = rng)
-    r_cph = conditional_renyi_te(x, y, cal_phase4; q = 2.0, h = h_gen,
+    r_cph = conditional_renyi_te(x, y, uk.cal_phase4; q = 2.0, h = h_gen,
                                  encoder = HurdleBins(2), encoder_z = PreEncoded(),
                                  surrogate = ConditionalShuffle(), nboot = nboot, rng = rng)
-
-    # Matched continuous Gaussian-copula family (all using calendar-aligned BlockShuffle(52))
-    r_gu  = gcopula_conditional_te(log1p.(x), log1p.(y); h = h_gen,
+    r_gu  = gcopula_conditional_te(uk.L[:, i], uk.L[:, j]; h = h_gen,
                                    surrogate = BlockShuffle(52), nboot = nboot, rng = rng)
     r_gds = gcopula_conditional_te(Y_deseas[:, i], Y_deseas[:, j]; h = h_gen,
                                    surrogate = BlockShuffle(52), nboot = nboot, rng = rng)
-    r_gca = gcopula_conditional_te(log1p.(x), log1p.(y), log1p.(z_l2o); h = h_gen,
+    r_gca = gcopula_conditional_te(uk.L[:, i], uk.L[:, j], log1p.(z_l2o); h = h_gen,
                                    surrogate = BlockShuffle(52), nboot = nboot, rng = rng)
-
-    # Overlap-safe leave-two-out de-waved 3D RTE (smooth_window = 2 <= h = 2)
-    r_d10 = dewaved_renyi_te(x, y, panel_agg; q = 1.0, h = h_gen,
+    r_d10 = dewaved_renyi_te(x, y, uk.panel_agg; q = 1.0, h = h_gen,
                              mode = :log_share, smooth_window = 2, leave_two_out = true,
                              encoder = QuantileBins(3), surrogate = BlockShuffle(52),
                              nboot = nboot, rng = rng)
@@ -204,47 +83,60 @@ for i in 1:M, j in 1:M
     end
 end
 
-println("UK Measles Spatial Flow Summary (h = 2 wks, 240 pairs, nboot = $nboot, exact Spearman):")
+println("UK Measles Spatial Flow Summary (h = 2 wks, 240 pairs, nboot = $nboot):")
 println("Estimator         | p<=.05 | FDR<=.05 | Hub->Sat | Sat->Hub | Ratio | ρ_S(Net,logP) | r(eTE,logD)")
 println("------------------+--------+----------+----------+----------+-------+---------------+------------")
 stats_out = Dict{String, NamedTuple}()
 for nm in names_est
     E, P = E_mats[nm], P_mats[nm]
-    p_vec = [P[i, j] for i in 1:M, j in 1:M if i != j]
-    q_vec = bh_fdr(p_vec)
-    n_sig = count(<=(0.05), p_vec)
-    n_fdr = count(<=(0.05), q_vec)
-    hs = mean(E[i, j] for i in 1:M, j in 1:M if is_hub[i] && !is_hub[j])
-    sh = mean(E[i, j] for i in 1:M, j in 1:M if !is_hub[i] && is_hub[j])
+    Q = adjust_pvalues(P; method = :bh)
+    n_sig = count(i != j && P[i, j] <= 0.05 for i in 1:M, j in 1:M)
+    n_fdr = count(v -> isfinite(v) && v <= 0.05, vec(Q))
+    hs = mean(E[i, j] for i in 1:M, j in 1:M if uk.is_hub[i] && !uk.is_hub[j])
+    sh = mean(E[i, j] for i in 1:M, j in 1:M if !uk.is_hub[i] && uk.is_hub[j])
     ratio = sh > 1e-6 ? hs / sh : NaN
-
     net_out = [sum(E[i, j] - E[j, i] for j in 1:M if j != i) for i in 1:M]
-    r_pop = spearman_r(net_out, log.(pops_full))
-
-    e_vec = [E[i, j] for i in 1:M, j in 1:M if i != j]
-    d_vec = [log(D_km[i, j]) for i in 1:M, j in 1:M if i != j]
-    r_dist = cor(e_vec, d_vec)
-
-    stats_out[nm] = (n_sig = n_sig, n_fdr = n_fdr, hs = hs, sh = sh, r_pop = r_pop, r_dist = r_dist)
+    r_pop = spearman_r(net_out, log.(uk.pops_full))
+    r_dist = cor([E[i, j] for i in 1:M, j in 1:M if i != j],
+                 [log(uk.D_km[i, j]) for i in 1:M, j in 1:M if i != j])
+    stats_out[nm] = (n_sig = n_sig, n_fdr = n_fdr, hs = hs, sh = sh, r_pop = r_pop, r_dist = r_dist, net_out = net_out)
     @printf("%-17s | %3d/240|  %3d/240 | %+8.4f | %+8.4f | %4.1fx |       %+.3f  |    %+.3f\n",
             nm, n_sig, n_fdr, hs, sh, ratio, r_pop, r_dist)
 end
+
+# Figure 1: England & Wales Graphs.SimpleDiGraph Causal Flow Maps
+net_gds = build_te_digraph(E_mats["DeseasLog_GCopula"], P_mats["DeseasLog_GCopula"];
+                           fdr_alpha = 0.05, top_k = 24, require_fdr = true)
+net_dew = build_te_digraph(E_mats["Dewaved_RTE_q10"], P_mats["Dewaved_RTE_q10"];
+                           fdr_alpha = 0.05, top_k = 18, require_fdr = false)
+
+fig1 = Figure(size = (980, 460))
+ax1 = Axis(fig1[1, 1])
+sc1 = plot_uk_te_network!(ax1, net_gds, uk.cities, uk.lons, uk.lats, uk.is_hub;
+                          title = "A. Deseasonalized GCopula: Hub→Satellite Hierarchy ($(ne(net_gds.g)) Top FDR Edges)",
+                          edge_color = PAL.navy)
+ax2 = Axis(fig1[1, 2])
+sc2 = plot_uk_te_network!(ax2, net_dew, uk.cities, uk.lons, uk.lats, uk.is_hub;
+                          title = "B. De-Waved 3D RTE (Agg. Removed): Local Corridors (e.g., Sheffield→Rotherham)",
+                          edge_color = PAL.teal)
+Colorbar(fig1[1, 3], sc1; label = "Mean Net Outflow\n(Red = Source, Blue = Sink)", width = 14)
+Label(fig1[0, 1:2], "Pre-Vaccination UK Measles Graphs.SimpleDiGraph Networks (Diamonds = Above-CCS Hubs, Circles = Satellites)";
+      fontsize = 12, font = :bold)
+fig1
 ```
 
-Look at the **matched continuous Gaussian-copula family** (same representation, same `BlockShuffle(52)` calendar-aligned null, varying ONLY conditioning):
+Look at the **matched continuous Gaussian-copula family** (same representation, same `BlockShuffle(52)` calendar-aligned null, varying only conditioning) and the two maps in Figure 1:
 
-- **`Uncond_GCopula`** and **`DeseasLog_GCopula`** preserve the strong **Hub $\to$ Satellite** asymmetry and high exact Spearman $\rho_S(\text{Net}, \log P)$, surviving Benjamini–Hochberg FDR at $q \le 0.05$!
-- Conditioning on the endogenous 362-location aggregate (`GCopula_CondAgg`) collapses $\rho_S(\text{Net}, \log P)$ cleanly—isolating the mediator attenuation without changing Rényi order or binning.
+- **Panel A (`DeseasLog_GCopula`)** captures the strong **Above-CCS Hub $\to$ Below-CCS Satellite** hierarchy (warm coral diamonds feeding cool blue satellites) with high $\rho_S(\text{Net}, \log P)$ and BH-FDR survival.
+- **Panel B (`Dewaved_RTE_q10`)** strips the 362-location England & Wales wave, collapsing the global megacity hierarchy (mediator attenuation) while isolating tight local twin-city spillover such as **Sheffield $\to$ Rotherham**!
 
-## Part B: Population-Noise Negative Control (Ruling Out Pure SNR Asymmetry)
+## 3. Population-Noise Negative Control (Ruling Out Pure SNR Asymmetry)
 
-Could the Hub $\to$ Satellite asymmetry arise purely because large cities have higher case counts (lower relative Poisson noise) while sharing an exogenous biennial wave with zero inter-city transmission? Let's test that directly with an **uncoupled negative-control panel** using the exact same 16 city populations `pops_full` and zero spatial coupling:
+Could the Hub $\to$ Satellite asymmetry arise purely because large cities have higher case counts (lower relative Poisson noise) while sharing an exogenous biennial wave with zero inter-city transmission? Let's test that directly with an **uncoupled negative-control panel** using the exact same 16 city populations `uk.pops_full` and zero spatial coupling:
 
 ```{julia}
 rng_nc = MersenneTwister(909)
-# Shared exogenous biennial + annual seasonal driver (ZERO inter-city coupling!)
-shared_wave = [1.0 + 0.55 * sin(2π * t / P_yr) + 0.45 * cos(2π * t / (2 * P_yr)) for t in 1:T]
-# Add shared stochastic macro fluctuation (common driver, zero city->city spillover)
+shared_wave = [1.0 + 0.55 * sin(2π * t / TYCHO_P_YR) + 0.45 * cos(2π * t / (2 * TYCHO_P_YR)) for t in 1:T]
 z_macro = zeros(Float64, T)
 for t in 2:T
     z_macro[t] = 0.75 * z_macro[t - 1] + 0.25 * randn(rng_nc)
@@ -252,14 +144,13 @@ end
 
 Y_nc = Matrix{Float64}(undef, T, M)
 for j in 1:M
-    rate_scale = 2.2e-4 * pops_full[j] # scales realistic count magnitudes & fadeouts by population
+    rate_scale = 2.2e-4 * uk.pops_full[j]
     for t in 1:T
         μ = max(0.05, rate_scale * shared_wave[t] * exp(0.45 * z_macro[t]))
-        # Overdispersed count draw (independent across cities given shared_wave & z_macro)
         Y_nc[t, j] = max(0.0, round(μ + sqrt(2.0 * μ) * randn(rng_nc)))
     end
 end
-Y_nc_deseas = hcat([seasonal_anomaly(log1p.(Y_nc[:, j]); period = P_yr, harmonics = 2) for j in 1:M]...)
+Y_nc_deseas = hcat([seasonal_anomaly(log1p.(Y_nc[:, j]); period = TYCHO_P_YR, harmonics = 2) for j in 1:M]...)
 
 E_nc = zeros(Float64, M, M)
 for i in 1:M, j in 1:M
@@ -270,189 +161,184 @@ for i in 1:M, j in 1:M
         rng = MersenneTwister(30_000 + 31 * i + j),
     ).effective_te
 end
-hs_nc = mean(E_nc[i, j] for i in 1:M, j in 1:M if is_hub[i] && !is_hub[j])
-sh_nc = mean(E_nc[i, j] for i in 1:M, j in 1:M if !is_hub[i] && is_hub[j])
+hs_nc = mean(E_nc[i, j] for i in 1:M, j in 1:M if uk.is_hub[i] && !uk.is_hub[j])
+sh_nc = mean(E_nc[i, j] for i in 1:M, j in 1:M if !uk.is_hub[i] && uk.is_hub[j])
 net_nc = [sum(E_nc[i, j] - E_nc[j, i] for j in 1:M if j != i) for i in 1:M]
+r_dist_nc = cor([E_nc[i, j] for i in 1:M, j in 1:M if i != j],
+                [log(uk.D_km[i, j]) for i in 1:M, j in 1:M if i != j])
 
-@printf("Population-Noise Negative Control [DeseasLog_GCopula, ZERO coupling]:\n")
-@printf("  Neg-Control : Hub->Sat = %+.4f, Sat->Hub = %+.4f, ρ_S(Net, logP) = %+.3f\n",
-        hs_nc, sh_nc, spearman_r(net_nc, log.(pops_full)))
-@printf("  UK Measles  : Hub->Sat = %+.4f, Sat->Hub = %+.4f, ρ_S(Net, logP) = %+.3f\n",
+@printf("Neg-Control (ZERO coupling): Hub->Sat=%+.4f, Sat->Hub=%+.4f, ρ_S(Net,logP)=%+.3f, r(eTE,logD)=%+.3f\n",
+        hs_nc, sh_nc, spearman_r(net_nc, log.(uk.pops_full)), r_dist_nc)
+@printf("Real UK Measles            : Hub->Sat=%+.4f, Sat->Hub=%+.4f, ρ_S(Net,logP)=%+.3f, r(eTE,logD)=%+.3f\n",
         stats_out["DeseasLog_GCopula"].hs, stats_out["DeseasLog_GCopula"].sh,
-        stats_out["DeseasLog_GCopula"].r_pop)
-```
+        stats_out["DeseasLog_GCopula"].r_pop, stats_out["DeseasLog_GCopula"].r_dist)
 
-This negative control is illuminating: **shared stochastic forcing + population-scaled Poisson noise *can* create positive Hub $\to$ Satellite TE and positive $\rho_S(\text{Net}, \log P)$ even with zero spatial transmission**, because large cities measure the shared driver with less Poisson noise! Comparing the observed UK measles flow against this negative control—and inspecting spatial distance decay (`r(eTE, logD) ≈ -0.18` in UK measles vs. ~0 under spatially unstructured noise) and specific local corridors—is therefore essential before attributing asymmetric TE to physical travelling waves.
-
-Let's inspect the net hierarchy (`DeseasLog_GCopula`) and the top exploratory residual corridors surviving both overlap-free `Dewaved_RTE_q10` (`w = 2 <= h = 2`) and `GCopula_CondAgg` (reporting both forward and reverse directions cleanly):
-
-```{julia}
-Eg = E_mats["DeseasLog_GCopula"]
-net_g = [sum(Eg[i, j] - Eg[j, i] for j in 1:M if j != i) for i in 1:M]
-ord_g = sortperm(net_g; rev = true)
-
-println("Net Flow Hierarchy [DeseasLog_GCopula — annual seasonality removed]:")
-println("  Top Sources: ", join([@sprintf("%s(%dk,%+.3f)", cities[i], round(Int, pops_full[i]/1e3), net_g[i]) for i in ord_g[1:5]], ", "))
-println("  Top Sinks  : ", join([@sprintf("%s(%dk,%+.3f)", cities[i], round(Int, pops_full[i]/1e3), net_g[i]) for i in ord_g[end:-1:(end-4)]], ", "))
-
-Ed, Pd = E_mats["Dewaved_RTE_q10"], P_mats["Dewaved_RTE_q10"]
-Ec, Pc = E_mats["GCopula_CondAgg"], P_mats["GCopula_CondAgg"]
-corridors = [(i, j, Ed[i, j] + Ec[i, j]) for i in 1:M, j in 1:M
-             if i != j && Pd[i, j] <= 0.05 && Pc[i, j] <= 0.05 && Ed[i, j] > 0 && Ec[i, j] > 0]
-sort!(corridors; by = x -> x[3], rev = true)
-
-println("\nExploratory Residual Corridors (nominal p <= 0.05 in BOTH overlap-free Dewaved_q10 & GCopula_CondAgg):")
-println("Source         -> Destination    | Dist km | Dewav q10 (net)    | GCopAgg (net)")
-println("---------------+-----------------+---------+--------------------+-------------------")
-for (i, j, _) in corridors[1:min(6, length(corridors))]
-    @printf("%-14s -> %-14s | %6.1f  | %+.4f (%+.4f) | %+.4f (%+.4f)\n",
-            cities[i], cities[j], D_km[i, j],
-            Ed[i, j], Ed[i, j] - Ed[j, i], Ec[i, j], Ec[i, j] - Ec[j, i])
+# Figure 2: Real UK Measles vs. Uncoupled Population-Noise Negative Control
+fig2 = Figure(size = (940, 340))
+ax1 = Axis(fig2[1, 1];
+           title = "A. Net Outflow vs. City Population (Real UK Measles)",
+           xlabel = "log₁₀(Population)", ylabel = "Net Effective TE Outflow (bits)")
+hlines!(ax1, [0.0]; color = PAL.muted, linestyle = :dash)
+logp = log10.(uk.pops_full)
+net_g = stats_out["DeseasLog_GCopula"].net_out
+scatter!(ax1, logp[uk.is_hub],  net_g[uk.is_hub];  marker = :diamond, markersize = 12, color = PAL.coral, label = "Above-CCS Hub")
+scatter!(ax1, logp[.!uk.is_hub], net_g[.!uk.is_hub]; marker = :circle,  markersize = 10, color = PAL.navy,  label = "Below-CCS Satellite")
+for i in 1:M
+    if uk.cities[i] in ("London", "Birmingham", "Liverpool", "Manchester", "Cardiff", "Worthing")
+        text!(ax1, logp[i], net_g[i] + 0.018; text = uk.cities[i], fontsize = 8.0, align = (:center, :bottom))
+    end
 end
+axislegend(ax1; position = :lt)
+
+ax2 = Axis(fig2[1, 2];
+           title = "B. Why Distance Decay Separates Real Spread from SNR Bias",
+           ylabel = "Statistic Value",
+           xticks = (1:3, ["Hub→Sat − Sat→Hub\n(×10)", "ρ_S(Net, log P)", "Distance Decay\n−r(eTE, log D)"]))
+hlines!(ax2, [0.0]; color = :black, linewidth = 1.0)
+real_bars = [10 * (stats_out["DeseasLog_GCopula"].hs - stats_out["DeseasLog_GCopula"].sh),
+             stats_out["DeseasLog_GCopula"].r_pop, -stats_out["DeseasLog_GCopula"].r_dist]
+nc_bars   = [10 * (hs_nc - sh_nc), spearman_r(net_nc, log.(uk.pops_full)), -r_dist_nc]
+barplot!(ax2, (1:3) .- 0.18, real_bars; width = 0.34, color = PAL.navy, label = "Real UK Measles")
+barplot!(ax2, (1:3) .+ 0.18, nc_bars;   width = 0.34, color = PAL.muted, label = "Uncoupled SNR Neg-Control")
+axislegend(ax2; position = :rt)
+fig2
 ```
 
-## Part C: Strictly Nested Two-Stage Residual Spatial Forecasting (`1959–1965`)
+Figure 2B reveals a subtle epidemiological lesson: **shared stochastic forcing + population-scaled Poisson noise *can* create positive Hub $\to$ Satellite TE and positive $\rho_S(\text{Net}, \log P)$ even with zero spatial transmission**, because large cities measure the shared driver with less Poisson noise! What separates real UK measles from pure SNR bias is **geographic distance decay** (`−r(eTE, log D) > 0` in UK measles vs. `≈ 0` in the spatially unstructured negative control) together with surviving local corridors!
 
-To avoid **internal validation leakage**, every screening score, Fourier deseasonalization, and demographic population average used to choose the spatial Ridge penalty $\lambda_{\text{sp}}$ is fitted **strictly on the inner training window (`1:626`, `1944–1955`)**, evaluated on the inner validation window (`627:782`, `1956–1958`), and only then refitted on the full training window (`1:782`, `1944–1958`) to forecast the held-out test period (`783:1108`, `1959–1965`)! All five spatial strategies—including `Dewaved_q10` (with overlap-free `smooth_window = min(2, h)`)—are evaluated consistently:
+## 4. Strictly Nested Two-Stage Residual Spatial Forecasting (`1959–1965`)
+
+To avoid **internal validation leakage**, every screening score, Fourier deseasonalization, and demographic population average used to choose the spatial Ridge penalty $\lambda_{\text{sp}}$ is fitted **strictly on the inner training window (`1:626`, `1944–1955`)**, tuned on `627:782` (`1956–1958`), and only then refitted on `1:782` (`1944–1958`) to forecast held-out `1959–1965`:
 
 ```{julia}
-L = log1p.(Y)
-t_val_start = 626  # inner train: 1..626 (1944-1955), inner val: 627..782 (1956-1958)
-t_train_end = 782  # held-out test: 783..1108 (1959-1965)
+t_val_start, t_train_end = 626, 782
 ar_lags = [0, 1, 2, 51, 52, 103, 104]
-
-function compute_train_screens(t_end::Int, max_demog_yr::Int, h::Int)
-    pops_cut = pops_for_cutoff(max_demog_yr)
-    Yt = Y[1:t_end, :]
-    Lt = L[1:t_end, :]
-    agg_t = panel_agg[1:t_end]
-    Lt_deseas = hcat([seasonal_anomaly(Lt[:, j]; period = P_yr, harmonics = 2) for j in 1:M]...)
-
-    S_grav = [i == j ? -Inf : (pops_cut[i] * pops_cut[j]) / max(D_km[i, j], 1.0) for i in 1:M, j in 1:M]
-    S_pear = fill(-Inf, M, M)
-    S_u20  = fill(-Inf, M, M)
-    S_d10  = fill(-Inf, M, M)
-    S_gds  = fill(-Inf, M, M)
-
-    sw = min(2, h) # strictly non-overlapping smoothing window
-    for i in 1:M, j in 1:M
-        i == j && continue
-        S_pear[i, j] = abs(cor(Lt[1:(end - h), i], Lt[(1 + h):end, j]))
-        S_u20[i, j]  = renyi_te(Yt[:, i], Yt[:, j]; q = 2.0, h = h,
-                                encoder = HurdleBins(2), nboot = 0).te
-        S_d10[i, j]  = dewaved_renyi_te(Yt[:, i], Yt[:, j], agg_t; q = 1.0, h = h,
-                                        mode = :log_share, smooth_window = sw,
-                                        leave_two_out = true, encoder = QuantileBins(3),
-                                        nboot = 0).te
-        S_gds[i, j]  = gcopula_conditional_te(Lt_deseas[:, i], Lt_deseas[:, j];
-                                              h = h, nboot = 0).te
-    end
-    return Dict("Gravity" => S_grav, "Pearson" => S_pear,
-                "Uncond_q20" => S_u20, "Dewaved_q10" => S_d10, "Deseas_GCop" => S_gds)
-end
-
-function build_ar_features(j::Int, ts::Vector{Int})
-    n = length(ts)
-    Xar = Matrix{Float64}(undef, n, length(ar_lags) + 4)
-    for (r, t) in enumerate(ts)
-        for (c, lg) in enumerate(ar_lags)
-            Xar[r, c] = L[t - lg, j]
-        end
-        ω1 = 2π * t / P_yr; ω2 = 2π * t / (2 * P_yr)
-        Xar[r, end - 3] = sin(ω1); Xar[r, end - 2] = cos(ω1)
-        Xar[r, end - 1] = sin(ω2); Xar[r, end]     = cos(ω2)
-    end
-    return Xar
-end
-
-function build_sp_features(nbrs::Vector{Int}, ts::Vector{Int})
-    n = length(ts); K = length(nbrs)
-    Xsp = Matrix{Float64}(undef, n, 2K)
-    for (r, t) in enumerate(ts), (k, nb) in enumerate(nbrs)
-        Xsp[r, 2k - 1] = L[t, nb]
-        Xsp[r, 2k]     = L[t, nb] - L[t - 2, nb]
-    end
-    return Xsp
-end
-
 λ_grid = [25.0, 100.0, 400.0, 1500.0, 6000.0, 1e9]
 strategies = ["AR_Biennial", "Gravity", "Pearson", "Uncond_q20", "Dewaved_q10", "Deseas_GCop"]
 
-for h in (2, 4)
-    # Strictly nested screening: inner screens fit ONLY on 1:626 (<= 1955); full screens on 1:782 (<= 1958)
-    scr_inner = compute_train_screens(t_val_start, 1955, h)
-    scr_full  = compute_train_screens(t_train_end, 1958, h)
+function compute_uk_screens(t_end::Int, max_demog_yr::Int, h::Int)
+    pops_cut = pops_for_cutoff(max_demog_yr)
+    Yt, Lt, agg_t = uk.Y[1:t_end, :], uk.L[1:t_end, :], uk.panel_agg[1:t_end]
+    Lt_d = hcat([seasonal_anomaly(Lt[:, j]; period = TYCHO_P_YR, harmonics = 2) for j in 1:M]...)
 
-    ts_sub = collect(105:(t_val_start - h))
-    ts_val = collect((t_val_start + 1):(t_train_end - h))
-    ts_tr  = collect(105:(t_train_end - h))
-    ts_te  = collect((t_train_end + 1):(T - h))
+    S = Dict(
+        "Gravity"     => [i == j ? -Inf : (pops_cut[i] * pops_cut[j]) / max(uk.D_km[i, j], 1.0) for i in 1:M, j in 1:M],
+        "Pearson"     => fill(-Inf, M, M),
+        "Uncond_q20"  => fill(-Inf, M, M),
+        "Dewaved_q10" => fill(-Inf, M, M),
+        "Deseas_GCop" => fill(-Inf, M, M),
+    )
+    sw = min(2, h)
+    for i in 1:M, j in 1:M
+        i == j && continue
+        S["Pearson"][i, j]     = abs(cor(Lt[1:(end - h), i], Lt[(1 + h):end, j]))
+        S["Uncond_q20"][i, j]  = renyi_te(Yt[:, i], Yt[:, j]; q = 2.0, h = h, encoder = HurdleBins(2), nboot = 0).te
+        S["Dewaved_q10"][i, j] = dewaved_renyi_te(Yt[:, i], Yt[:, j], agg_t; q = 1.0, h = h,
+                                                  mode = :log_share, smooth_window = sw,
+                                                  leave_two_out = true, encoder = QuantileBins(3), nboot = 0).te
+        S["Deseas_GCop"][i, j] = gcopula_conditional_te(Lt_d[:, i], Lt_d[:, j]; h = h, nboot = 0).te
+    end
+    return S
+end
+
+build_uk_ar(j, ts) = begin
+    X = Matrix{Float64}(undef, length(ts), length(ar_lags) + 4)
+    for (r, t) in enumerate(ts)
+        for (c, lg) in enumerate(ar_lags); X[r, c] = uk.L[t - lg, j]; end
+        ω1 = 2π * t / TYCHO_P_YR; ω2 = 2π * t / (2 * TYCHO_P_YR)
+        X[r, end-3] = sin(ω1); X[r, end-2] = cos(ω1); X[r, end-1] = sin(ω2); X[r, end] = cos(ω2)
+    end
+    X
+end
+
+build_uk_sp(nbrs, ts) = begin
+    X = Matrix{Float64}(undef, length(ts), 2 * length(nbrs))
+    for (r, t) in enumerate(ts), (k, nb) in enumerate(nbrs)
+        X[r, 2k - 1] = uk.L[t, nb]
+        X[r, 2k]     = uk.L[t, nb] - uk.L[t - 2, nb]
+    end
+    X
+end
+
+uk_fc_deltas = Dict{Int, Dict{String, NamedTuple}}()
+for h in (2, 4)
+    scr_in   = compute_uk_screens(t_val_start, 1955, h)
+    scr_full = compute_uk_screens(t_train_end, 1958, h)
+    ts_sub = collect(105:(t_val_start - h)); ts_val = collect((t_val_start + 1):(t_train_end - h))
+    ts_tr  = collect(105:(t_train_end - h)); ts_te  = collect((t_train_end + 1):(T - h))
 
     println("\n--- Strictly Nested Held-Out Forecasts (1959–1965, h = $h weeks, K = 3) ---")
     println("Strategy    | LogMSE All | Δ vs AR   | Above-CCS | Below-CCS | Desc. Tail-MSE")
     println("------------+------------+-----------+-----------+-----------+---------------")
-
-    ar_mse_ref = NaN
+    ar_ref = NaN; ar_tref = NaN
+    uk_fc_deltas[h] = Dict{String, NamedTuple}()
     for strat in strategies
-        mse_hub_v = Float64[]; mse_sat_v = Float64[]; tail_v = Float64[]
+        mh = Float64[]; ms = Float64[]; tv = Float64[]
         for j in 1:M
-            y_sub = [L[t + h, j] for t in ts_sub]
-            y_val = [L[t + h, j] for t in ts_val]
-            y_tr  = [L[t + h, j] for t in ts_tr]
-            y_te  = [L[t + h, j] for t in ts_te]
+            y_sub = [uk.L[t + h, j] for t in ts_sub]; y_val = [uk.L[t + h, j] for t in ts_val]
+            y_tr  = [uk.L[t + h, j] for t in ts_tr];  y_te  = [uk.L[t + h, j] for t in ts_te]
 
-            m_ar_sub  = fit_ridge(build_ar_features(j, ts_sub), y_sub; λ = 2.0)
-            res_sub   = y_sub .- predict_ridge(m_ar_sub, build_ar_features(j, ts_sub))
-            res_val   = y_val .- predict_ridge(m_ar_sub, build_ar_features(j, ts_val))
-
-            m_ar_full = fit_ridge(build_ar_features(j, ts_tr), y_tr; λ = 2.0)
-            res_tr    = y_tr .- predict_ridge(m_ar_full, build_ar_features(j, ts_tr))
-            yhat_te   = predict_ridge(m_ar_full, build_ar_features(j, ts_te))
+            m_s = fit_ridge(build_uk_ar(j, ts_sub), y_sub; λ = 2.0)
+            rs = y_sub .- predict_ridge(m_s, build_uk_ar(j, ts_sub))
+            rv = y_val .- predict_ridge(m_s, build_uk_ar(j, ts_val))
+            m_f = fit_ridge(build_uk_ar(j, ts_tr), y_tr; λ = 2.0)
+            rt = y_tr .- predict_ridge(m_f, build_uk_ar(j, ts_tr))
+            yh = predict_ridge(m_f, build_uk_ar(j, ts_te))
 
             if strat != "AR_Biennial"
-                # Inner tuning uses strictly inner-screened neighbors
-                Si = scr_inner[strat]
-                nbrs_in = sortperm([Si[i, j] for i in 1:M]; rev = true)[1:3]
-                Xsp_sub = build_sp_features(nbrs_in, ts_sub)
-                Xsp_val = build_sp_features(nbrs_in, ts_val)
-                best_λ = 1e9; best_v = mse(res_val, zeros(length(res_val)))
+                nb_in = sortperm([scr_in[strat][i, j] for i in 1:M]; rev = true)[1:3]
+                Xs, Xv = build_uk_sp(nb_in, ts_sub), build_uk_sp(nb_in, ts_val)
+                bλ = 1e9; bv = mse(rv, zeros(length(rv)))
                 for λ in λ_grid
-                    ms = fit_ridge(Xsp_sub, res_sub; λ = λ)
-                    ev = mse(res_val, predict_ridge(ms, Xsp_val))
-                    if ev < best_v
-                        best_v = ev; best_λ = λ
-                    end
+                    ev = mse(rv, predict_ridge(fit_ridge(Xs, rs; λ = λ), Xv))
+                    if ev < bv; bv = ev; bλ = λ; end
                 end
-                # Final fit uses full-training neighbors with the nested-selected λ_sp
-                if best_λ < 1e8
-                    Sf = scr_full[strat]
-                    nbrs_full = sortperm([Sf[i, j] for i in 1:M]; rev = true)[1:3]
-                    ms_full = fit_ridge(build_sp_features(nbrs_full, ts_tr), res_tr; λ = best_λ)
-                    yhat_te = yhat_te .+ predict_ridge(ms_full, build_sp_features(nbrs_full, ts_te))
+                if bλ < 1e8
+                    nb_f = sortperm([scr_full[strat][i, j] for i in 1:M]; rev = true)[1:3]
+                    yh = yh .+ predict_ridge(fit_ridge(build_uk_sp(nb_f, ts_tr), rt; λ = bλ), build_uk_sp(nb_f, ts_te))
                 end
             end
-
-            m_j = mse(y_te, yhat_te)
-            t_j = tail_mse(y_te, yhat_te; quantile_thresh = 0.90)
-            push!(is_hub[j] ? mse_hub_v : mse_sat_v, m_j)
-            isfinite(t_j) && push!(tail_v, t_j)
+            push!(uk.is_hub[j] ? mh : ms, mse(y_te, yh))
+            tj = tail_mse(y_te, yh; quantile_thresh = 0.90)
+            isfinite(tj) && push!(tv, tj)
         end
-        m_all = mean(vcat(mse_hub_v, mse_sat_v))
-        if strat == "AR_Biennial"
-            ar_mse_ref = m_all
-        end
-        delta_pct = 100 * (m_all - ar_mse_ref) / ar_mse_ref
+        m_all = mean(vcat(mh, ms)); t_all = mean(tv)
+        strat == "AR_Biennial" && (ar_ref = m_all; ar_tref = t_all)
+        dp = 100 * (m_all - ar_ref) / ar_ref
+        tp = 100 * (t_all - ar_tref) / ar_tref
+        uk_fc_deltas[h][strat] = (dp = dp, tp = tp)
         @printf("%-11s |    %.5f | %+7.2f%%  |   %.5f |   %.5f |        %.5f\n",
-                strat, m_all, delta_pct, mean(mse_hub_v), mean(mse_sat_v), mean(tail_v))
+                strat, m_all, dp, mean(mh), mean(ms), t_all)
     end
 end
+
+# Figure 3: Nested 1959–1965 Spatial Forecast Improvement Over Biennial AR
+st_p = strategies[2:end]
+cols_uk = [PAL.muted, PAL.sky, PAL.coral, PAL.gold, PAL.purple]
+fig3 = Figure(size = (920, 320))
+for (pi, (field, ylab, ttl)) in enumerate([
+    (:dp, "% Δ Overall LogMSE vs. AR", "A. Overall LogMSE Change (1959–1965)"),
+    (:tp, "% Δ Upper-Tail MSE vs. AR", "B. Upper-Tail (Top 10%) MSE Change"),
+])
+    ax = Axis(fig3[1, pi]; title = ttl, ylabel = ylab, xticks = (1:5, st_p), xticklabelrotation = 0.22)
+    hlines!(ax, [0.0]; color = :black, linestyle = :dash)
+    v2 = [getproperty(uk_fc_deltas[2][s], field) for s in st_p]
+    v4 = [getproperty(uk_fc_deltas[4][s], field) for s in st_p]
+    barplot!(ax, (1:5) .- 0.18, v2; width = 0.34, color = [(c, 0.90) for c in cols_uk], label = "h = 2 wks")
+    barplot!(ax, (1:5) .+ 0.18, v4; width = 0.34, color = [(c, 0.45) for c in cols_uk],
+             strokecolor = cols_uk, strokewidth = 1.2, label = "h = 4 wks")
+    pi == 1 && axislegend(ax; position = :lb)
+end
+fig3
 ```
 
 ## Key Scientific & Methodological Takeaways
 
 1. **Matched conditioning clarifies the pacemaker mediator effect:** Within the same continuous rank-normal family and `BlockShuffle(52)` calendar null, removing annual seasonality (`DeseasLog_GCopula`) preserves the strong Hub $\to$ Satellite hierarchy and BH-FDR-significant edges, whereas conditioning on the 362-location aggregate (`GCopula_CondAgg`) collapses $\rho_S(\text{Net}, \log P)$ while isolating residual local corridors (`Sheffield -> Rotherham`).
-2. **Always run a population-noise negative control:** Because large cities have lower Poisson observation noise, an uncoupled shared-wave system also generates positive Hub $\to$ Satellite asymmetry—so physical travelling-wave claims must pair directional asymmetry with geographic distance decay and local corridor verification.
-3. **Honest nested forecasting gains are modest and competitive:** Once internal screening and demographic averages are strictly nested inside `1:626`, average 2- to 4-week `LogMSE` improvements over a strong biennial AR baseline are modest (`~0.4%–0.7%`), with `Gravity`, `Pearson`, and `Deseas_GCop` closely competitive—and descriptive upper-tail reductions (`Tail-MSE`) should always be interpreted alongside full-sample proper scores.
+2. **Always pair directional asymmetry with a negative control and distance decay:** Because large cities have lower Poisson observation noise, an uncoupled shared-wave system also generates positive Hub $\to$ Satellite asymmetry—so physical travelling-wave claims should verify geographic distance decay and local corridors.
+3. **Honest nested forecasting gains on strongly biennial measles are modest and competitive:** Once internal screening and demographic averages are strictly nested inside `1:626`, average 2- to 4-week `LogMSE` improvements over a strong biennial AR baseline are modest (`~0.4%–0.7%`), with `Gravity`, `Pearson`, and `Deseas_GCop` closely competitive.
+
+*What's next:* Pre-vaccination UK measles is an endemic metapopulation driven by pacemaker megacities. What happens in a **newly emerging multi-zone outbreak** where dozens of health zones ride a single shared national wave? **Vignette 7** moves to the **2026 DRC Bundibugyo Ebola (`BDBV`)** outbreak to show how leave-two-out de-waving prunes a dense national-wave hairball down to sparse intra-province spillover corridors.
 
 ## References
 

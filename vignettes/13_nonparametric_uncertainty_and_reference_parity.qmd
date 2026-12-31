@@ -12,7 +12,7 @@ Standard transfer entropy software tests only the sharp null hypothesis $H_0: T^
 2. **Directional certainty:** Given two strongly coupled locations, what is $P(T^R_{i \to j} > T^R_{j \to i} \mid \text{data})$—is `TX → OK` genuinely unidirectional while `GA ↔ AL` is reciprocal?
 3. **Topology & forecast stability:** How stable are `Graphs.jl` network edges across epidemic seasons, and does weighting spatial forecast predictors by their **Bayesian Posterior Inclusion Probability (`PIP`)** outperform hard top-$K$ screening?
 
-Crucially, `RenyiTransferEntropy.jl` (`v0.3.0+`) answers all three **without assuming a parametric epidemic model**, preserving TE's model-free appeal via:
+Crucially, `RenyiTransferEntropy.jl` answers all three **without assuming a parametric epidemic model**, preserving TE's model-free appeal via:
 
 - **`BlockBayesianBootstrap(52)` & `SeasonBlockBootstrap(52)`** (`te_uncertainty`, `pairwise_te_uncertainty`) with **automatic bias-corrected pivotal intervals** across discrete Rényi orders (see also Vignette 14 for `Block-BCa` and exact variable-memory Bayesian Context Trees);
 - **Semiparametric Gaussian-copula uncertainty** (`gcopula_te_uncertainty`) combining **Bartlett/Newey–West score-residual $N_{\text{eff}}$**, exact **Ince et al. (2017) digamma bias correction** (`gcopula_bias`), analytic Fisher-$z$ intervals, **`Block-BCa` (`ci_bca`)**, and unit-information BIC **Posterior Inclusion Probabilities (`pip`)**; and
@@ -28,21 +28,14 @@ set_tycho_theme!()
 
 refdir = normpath(joinpath(@__DIR__, "..", "test", "r_comparison"))
 
-function read_ref_csv(path::AbstractString)
-    lines = filter(!isempty, readlines(path))
-    hdr = String.(split(lines[1], ','))
-    cols = Dict(h => String[] for h in hdr)
-    for line in lines[2:end]
-        for (h, v) in zip(hdr, split(line, ','))
-            push!(cols[h], String(v))
-        end
-    end
-    return cols, length(lines) - 1
-end
-
 ser, T_ref = read_ref_csv(joinpath(refdir, "ref_series.csv"))
 rx = parse.(Float64, ser["x"]); ry = parse.(Float64, ser["y"]); rz = parse.(Float64, ser["z"])
 rsx = parse.(Int, ser["sx"]); rsy = parse.(Int, ser["sy"]); rsz = parse.(Int, ser["sz"])
+
+# Direct check of weighted_renyi_entropy (on state masses) and Bartlett autocorrelation ESS ratio
+state_masses = [float(count(==(k), rsy)) for k in sort(unique(rsy))]
+@printf("State-mass Rényi entropy H_{0.5}(Y) = %.4f bits | Bartlett ESS ratio(Y) = %.3f\n\n",
+        weighted_renyi_entropy(state_masses, 0.5), bartlett_ess_ratio(ry))
 
 ref_te, n_te = read_ref_csv(joinpath(refdir, "ref_te_exact.csv"))
 println("Exact Discrete TE Parity vs. CRAN RTransferEntropy & infotheo (bits):")
@@ -107,7 +100,7 @@ Every deterministic TE functional (`q = 0.25..3.0`), conditional TE, rank-normal
 
 ## 2. Why Tail-Weighted Rényi TE ($q < 1$) Needs Bias-Corrected Pivotal Intervals
 
-When $q < 1$, the Jizba escort distribution amplifies sparse tail bins, introducing **positive finite-sample bias** ($\mathbb{E}[\hat{T}^R(0.5)] > T^R(0.5)$), and even at $q \ge 1$ finite-sample histogram plug-in TE retains upward bias. Naive percentile bootstrap intervals inherit *twice* this upward shift, causing severe under-coverage (`26%–28%` at $q=0.5$ in Exp 16!). By default (`interval = :auto` in `v0.4.0`), `te_uncertainty` automatically uses **bias-corrected pivotal intervals** (`2*te - q_{0.975}`, `2*te - q_{0.025}`) across all discrete orders (yielding `86%–93%` calibrated coverage in Exp 17; see Vignette 14):
+When $q < 1$, the Jizba escort distribution amplifies sparse tail bins, introducing **positive finite-sample bias** ($\mathbb{E}[\hat{T}^R(0.5)] > T^R(0.5)$), and even at $q \ge 1$ finite-sample histogram plug-in TE retains upward bias. Naive percentile bootstrap intervals inherit *twice* this upward shift, causing severe under-coverage at $q = 0.5$. By default (`interval = :auto`), `te_uncertainty` automatically uses **bias-corrected pivotal intervals** (`2*te - q_{0.975}`, `2*te - q_{0.025}`) across all discrete orders, restoring well-calibrated coverage (see also Vignette 14):
 
 ```{julia}
 # Illustrate posterior/bootstrap distributions across q = 0.5, 1.0, 2.0 on the coupled seasonal reference series
@@ -262,29 +255,13 @@ function compare_uq_forecast(p; use_hurdle::Bool = false)
         end
         X
     end
-    build_sp_raw(nbrs, ts) = begin
+    build_sp(nbrs, ts) = begin
         X = Matrix{Float64}(undef, length(ts), 2 * length(nbrs))
         for (r, t) in enumerate(ts), (k, nb) in enumerate(nbrs)
             X[r, 2k - 1] = L_imp[t, nb]
             X[r, 2k]     = L_imp[t, nb] - L_imp[t - 2, nb]
         end
         X
-    end
-    # Pre-standardize on training slice ONLY, then multiply columns by sqrt(w_k) and call
-    # fit_ridge(...; standardize = false) so ridge applies exact differential penalty λ / w_k!
-    scale_and_weight(Xtr, Xev, wts) = begin
-        n_tr, p_col = size(Xtr)
-        Ztr = Matrix{Float64}(undef, n_tr, p_col)
-        Zev = Matrix{Float64}(undef, size(Xev, 1), p_col)
-        for c in 1:p_col
-            m = mean(@view Xtr[:, c])
-            s = n_tr > 1 ? std(@view Xtr[:, c]) : 1.0
-            s = s > 1e-12 ? s : 1.0
-            sw = sqrt(max(wts[cld(c, 2)], 0.0))
-            Ztr[:, c] .= ((@view Xtr[:, c]) .- m) ./ s .* sw
-            Zev[:, c] .= ((@view Xev[:, c]) .- m) ./ s .* sw
-        end
-        Ztr, Zev
     end
 
     res = Dict{Int, Dict{String, NamedTuple}}()
@@ -337,16 +314,18 @@ function compare_uq_forecast(p; use_hurdle::Bool = false)
                 nb_i, wt_i, nb_f, wt_f = specs[st]
                 yh = copy(yh_ar)
                 if !isempty(wt_i) && maximum(wt_i) > 0.05
-                    Xs, Xv = scale_and_weight(build_sp_raw(nb_i, ts_sub), build_sp_raw(nb_i, ts_val), wt_i)
+                    # Expand per-neighbor weights across (level, momentum) columns for differential ridge shrinkage
+                    fw_i = repeat(wt_i; inner = 2)
+                    Xs, Xv = build_sp(nb_i, ts_sub), build_sp(nb_i, ts_val)
                     bλ = 1e9; bv = mse(rv, zeros(length(rv)))
                     for λ in λ_grid
-                        ev = mse(rv, predict_ridge(fit_ridge(Xs, rs; λ = λ, standardize = false), Xv))
+                        ev = mse(rv, predict_ridge(fit_ridge(Xs, rs; λ = λ, feature_weights = fw_i), Xv))
                         if ev < bv; bv = ev; bλ = λ; end
                     end
                     if bλ < 1e8 && !isempty(wt_f) && maximum(wt_f) > 0.05
-                        Xt, Xe = scale_and_weight(build_sp_raw(nb_f, ts_tr), build_sp_raw(nb_f, ts_te), wt_f)
-                        mf = fit_ridge(Xt, rt; λ = bλ, standardize = false)
-                        yh = yh .+ predict_ridge(mf, Xe)
+                        fw_f = repeat(wt_f; inner = 2)
+                        mf = fit_ridge(build_sp(nb_f, ts_tr), rt; λ = bλ, feature_weights = fw_f)
+                        yh = yh .+ predict_ridge(mf, build_sp(nb_f, ts_te))
                     end
                 end
                 push!(mv[st], mse(ye, yh))
@@ -404,7 +383,9 @@ fig5
 
 1. **Exact Cross-Language Reference Parity:** Pure-stdlib `RenyiTransferEntropy.jl` matches CRAN `RTransferEntropy`, `infotheo`, `boot`, and R `stats` (Ince et al. 2017 GCMI + `digamma` + `qnorm`) to **~1–16 ULP** (`~1e-15` absolute), verified automatically in `test/test_r_reference_parity.jl`.
 2. **Nonparametric Uncertainty Without Parametric Assumptions:** `te_uncertainty`, `gcopula_te_uncertainty`, and `pairwise_te_uncertainty` deliver coherent credible intervals, directional probabilities $P(T_{i \to j} > T_{j \to i})$, and `Graphs.jl` edge-stability scores—with automatic bias-corrected pivotal intervals rescuing $q < 1$ Rényi coverage.
-3. **True Differential PIP Ridge Weighting vs. Matched Cardinality:** Applying `sqrt.(PIP)` scaling to training-standardized predictors with `fit_ridge(...; standardize = false)` implements exact differential ridge shrinkage ($\lambda / \text{PIP}_k$) rather than letting column standardization cancel weights. Against the matched unweighted `GCop_Top6` control, `GCop_PIP_Wt` achieves virtually identical accuracy on both US Polio (`-33.3%` vs. `-33.9%` at `h=4w`, `Tail -50.1%`) and 122-Cities P&I (`-3.0%` vs. `-3.3%` at `h=2w`), showing that expanding from `Top3` (`-25.8%`) to `Top6` drives most of the Gaussian-copula gain while `Renyi05_LCB` improves over matched `Renyi05_Top3` on US Polio (`-17.3%` vs. `-16.3%` at `h=4w`).
+3. **True Differential PIP Ridge Weighting vs. Matched Cardinality:** Passing `feature_weights = repeat(PIP; inner = 2)` directly to `fit_ridge` applies exact differential ridge shrinkage ($\lambda / \text{PIP}_k$) on training-standardized predictors while keeping `predict_ridge` directly on raw test features. Against the matched unweighted `GCop_Top6` control, `GCop_PIP_Wt` achieves virtually identical accuracy on both US Polio (`-33.3%` vs. `-33.9%` at `h=4w`, `Tail -50.1%`) and 122-Cities P&I (`-3.0%` vs. `-3.3%` at `h=2w`), showing that expanding from `Top3` (`-25.8%`) to `Top6` drives most of the Gaussian-copula gain while `Renyi05_LCB` improves over matched `Renyi05_Top3` on US Polio (`-17.3%` vs. `-16.3%` at `h=4w`).
+
+*What's next:* Block-bootstrap uncertainty still fixes the Markov embedding lags `(k, l)` in advance. **Vignette 14** introduces **Bayesian Context Trees (`BCT`)** for exact surrogate-free Bayes factors over variable Markov memory, alongside a head-to-head comparison of `Block-BCa` vs. pivotal intervals.
 
 ## References
 

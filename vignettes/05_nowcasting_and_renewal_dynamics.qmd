@@ -20,12 +20,9 @@ In real-time epidemic surveillance, recent case counts are **right-truncated**: 
 Consider a cumulative reporting-delay triangle $C$ across 6 onset weeks (rows) and 4 weekly development lags (columns $d = 0, 1, 2, 3$), where unobserved future cells are `NaN`:
 
 ```{julia}
-using Printf
-using Random
-using Statistics
-using RenyiTransferEntropy
+include("tycho_helpers.jl")
+set_tycho_theme!()
 
-# Cumulative reporting triangle: rows = onset weeks, cols = dev lags 0, 1, 2, 3
 C = [
     42.0  118.0  146.0  152.0;
     38.0  104.0  131.0  137.0;
@@ -38,43 +35,53 @@ C = [
 mack = mack_chain_ladder(C)
 
 println("Development factors f̂_k : ", round.(mack.step_factors; digits = 4))
-println("Mack variance σ̂_k²      : ", round.(mack.sigma2; digits = 4))
 println("Lag completeness (1/M_d): ", round.(100 .* mack.completeness; digits = 1), "%")
-println("\nRow | Latest | Ultimate | Reserve | Process SD | Param SD | Mack SE | Rel SE")
-println("----+--------+----------+---------+------------+----------+---------+-------")
-for i in 1:size(C, 1)
-    lat = C[i, mack.latest_col[i]]
-    @printf(" %2d | %6.1f |  %7.1f | %7.1f |     %6.2f |   %6.2f |  %6.2f | %5.1f%%\n",
-            i, lat, mack.ultimate[i], mack.reserve[i],
-            sqrt(mack.process_var[i]), sqrt(mack.param_var[i]),
-            mack.se[i], 100 * mack.rel_se[i])
-end
-@printf("\nTotal IBNR reserve = %.1f ± %.2f (Mack Theorem 11 SE including cross-origin covariance)\n",
+@printf("Total IBNR reserve = %.1f ± %.2f (Mack Theorem 11 SE including cross-origin covariance)\n",
         mack.total_reserve, mack.total_se)
 @assert mack.se[6] > mack.se[5] > mack.se[4] > 0.0
-```
 
-Crucially, Mack (1993) satisfies **both** exact scale/unit invariance (multiplying the whole triangle by a constant leaves `rel_se` unchanged) **and** exact exposure-weighted process risk: within the same triangle, an incomplete origin with $100\times$ larger current exposure (`1000` vs. `10` cases at lag 0) has a **$\sqrt{100} = 10\times$ smaller process relative SE**:
-
-```{julia}
+# Verify exact exposure-weighted process risk: 100× larger exposure -> exactly 10× smaller process rel-SE
 C_exp = [
     100.0   200.0   240.0;
     120.0   252.0   297.0;
      80.0   152.0   184.0;
-     10.0     NaN     NaN; # small target exposure
-   1000.0     NaN     NaN; # 100× larger target exposure at the same lag
+     10.0     NaN     NaN;
+   1000.0     NaN     NaN;
 ]
 mk_exp = mack_chain_ladder(C_exp)
 proc_rel_small = sqrt(mk_exp.process_var[4]) / mk_exp.ultimate[4]
 proc_rel_large = sqrt(mk_exp.process_var[5]) / mk_exp.ultimate[5]
-@printf("Process relative SE: C=10 -> %.2f%%  vs.  C=1000 -> %.2f%% (ratio = %.2f×, exact √100 = 10.00×)\n",
+@printf("Process relative SE: C=10 -> %.2f%% vs. C=1000 -> %.2f%% (exact ratio = %.2f×)\n",
         100 * proc_rel_small, 100 * proc_rel_large, proc_rel_small / proc_rel_large)
 @assert isapprox(proc_rel_small / proc_rel_large, 10.0; rtol = 1e-10)
+
+# Figure 1: Mack (1993) Observed vs. Ultimate Nowcast + Process/Parameter Uncertainty Decomposition
+latest_v = [C[i, mack.latest_col[i]] for i in 1:6]
+fig1 = Figure(size = (960, 340))
+
+ax1 = Axis(fig1[1, 1];
+           title = "A. Mack (1993) Nowcast: Reported to Date vs. Ultimate (± 1.96 SE)",
+           xlabel = "Onset Week", ylabel = "Cumulative Cases",
+           xticks = 1:6)
+barplot!(ax1, 1:6, latest_v; width = 0.52, color = PAL.navy, label = "Reported to Date")
+barplot!(ax1, 1:6, mack.reserve; offset = latest_v, width = 0.52, color = (PAL.coral, 0.72),
+         label = "Projected IBNR Reserve")
+errorbars!(ax1, 4:6, mack.ultimate[4:6], 1.96 .* mack.se[4:6]; color = :black, linewidth = 1.8, whiskerwidth = 8)
+axislegend(ax1; position = :lt)
+
+ax2 = Axis(fig1[1, 2];
+           title = "B. Reporting Completeness & MSEP Decomposition",
+           xlabel = "Onset Week (Incomplete Rows 4–6)", ylabel = "Variance Contribution (Cases²)",
+           xticks = (4:6, ["Week 4\n(lag 2)", "Week 5\n(lag 1)", "Week 6\n(lag 0)"]))
+barplot!(ax2, (4:6) .- 0.16, mack.process_var[4:6]; width = 0.30, color = PAL.teal, label = "Process Variance (1/Ĉ)")
+barplot!(ax2, (4:6) .+ 0.16, mack.param_var[4:6];   width = 0.30, color = PAL.purple, label = "Parameter Variance (1/S_k)")
+axislegend(ax2; position = :lt)
+fig1
 ```
 
 ## 2. Sparse Subnational Shrinkage (`regularized_chain_ladder`) & Pipeline Calibration (`throughput_adjust`)
 
-When a small province lacks enough historical pairs for an exposure-weighted triangle, `regularized_chain_ladder` shrinks noisy development ratios toward national factors while reporting an explicit `heuristic_log_sd` (not attributed to Mack 1993), and `throughput_adjust` applies a bounded pipeline-speed correction:
+When a small province lacks enough historical pairs for an exposure-weighted triangle, `regularized_chain_ladder` shrinks noisy development ratios toward national factors while reporting an explicit `heuristic_log_sd`, and `throughput_adjust` applies a bounded pipeline-speed correction:
 
 ```{julia}
 nat_num = [320.0, 410.0, 438.0, 445.0]
@@ -86,7 +93,6 @@ nat_logs = [
     [0.01, 0.03, 0.02, 0.02, 0.01],
 ]
 nat_reg = regularized_chain_ladder(nat_num, nat_den, nat_logs)
-
 prov_reg = regularized_chain_ladder(
     [24.0, 29.0, 31.0, 31.0],
     [7.0,  22.0, 28.5, 30.8],
@@ -120,6 +126,19 @@ rmse_persist = rmse(obs_cases[5:end], obs_cases[4:(end - 1)])
 rmse_renewal = rmse(obs_cases[5:end], Λ[5:end])
 @printf("1-week RMSE: Lag-1 persistence = %.2f  vs.  Renewal convolution Λ_t = %.2f\n",
         rmse_persist, rmse_renewal)
+
+# Figure 2: Renewal Pressure Λ_t vs. Noisy Weekly Incidence & Lag-1 Persistence
+fig2 = Figure(size = (880, 310))
+ax = Axis(fig2[1, 1];
+          title = @sprintf("Causal Generation-Time Renewal Prior Λ_t (RMSE %.2f vs. Lag-1 Persistence %.2f)",
+                           rmse_renewal, rmse_persist),
+          xlabel = "Week", ylabel = "Weekly Cases")
+scatter!(ax, 1:35, obs_cases; color = (PAL.slate, 0.65), markersize = 7, label = "Observed Incidence I_t")
+lines!(ax, 2:35, obs_cases[1:34]; color = PAL.muted, linestyle = :dash, linewidth = 1.6, label = "Lag-1 Persistence I_{t-1}")
+lines!(ax, 2:35, Λ[2:35]; color = PAL.navy, linewidth = 2.4, label = "Renewal Pressure Λ_t")
+lines!(ax, 1:35, true_wave; color = (PAL.teal, 0.75), linestyle = :dot, linewidth = 1.8, label = "Underlying Mean Wave")
+axislegend(ax; position = :rt)
+fig2
 ```
 
 ## 4. Optional Continuous Estimators via the `Associations.jl` Extension
@@ -143,15 +162,13 @@ using Associations
 
 res_knn = associations_renyi_te(
     x, y;
-    q = 0.5,
-    h = 3,
-    target_lag = 3,
+    q = 0.5, h = 3, target_lag = 3,
     method = :knn,       # Kraskov (q=1) / LeonenkoProzantoSavani(Renyi) (q!=1)
-    k_nn = 8,
-    surrogate = CircularShift(14),
-    nboot = 100,
+    k_nn = 8, surrogate = CircularShift(14), nboot = 100,
 )
 ```
+
+*What's next:* With foundations, surrogate nulls, confounding control, lag-aligned forecasting, and delay nowcasting in place, Part III puts the full toolkit to work on real epidemiological panels—starting in **Vignette 6** with pre-vaccination **UK measles** metapopulation flows across England and Wales.
 
 ## References
 

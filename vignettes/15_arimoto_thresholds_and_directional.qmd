@@ -24,20 +24,6 @@ set_tycho_theme!()
 
 refdir = normpath(joinpath(@__DIR__, "..", "test", "r_comparison"))
 
-function read_ref_csv(path::AbstractString)
-    lines = filter(!isempty, readlines(path))
-    hdr = String.(split(lines[1], ','))
-    cols = Dict(h => String[] for h in hdr)
-    for line in lines[2:end]
-        for (h, v) in zip(hdr, split(line, ','))
-            push!(cols[h], String(v))
-        end
-    end
-    return cols, length(lines) - 1
-end
-
-ulp_unit(a, b) = abs(a - b) / eps(max(1.0, abs(b)))
-
 red_pmf = [0.50 0.30 0.15 0.05; 0.10 0.25 0.40 0.25; 0.70 0.20 0.10 0.00; 0.05 0.15 0.35 0.45; 0.30 0.30 0.20 0.20]
 full_pmf = [0.80 0.15 0.04 0.01; 0.02 0.10 0.58 0.30; 0.90 0.08 0.02 0.00; 0.00 0.05 0.25 0.70; 0.15 0.45 0.30 0.10]
 wts_pmf = [1.5, 2.25, 0.75, 3.0, 1.0]
@@ -124,6 +110,12 @@ z_16 = [ones(Int, 4); fill(2, 12)]
 qs = [0.25, 0.5, 0.75, 0.9, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0]
 te_jks = [raw_conditional_renyi_te(x_16, y_16, z_16; h = 8, q = q)[1] for q in qs]
 te_ari = [raw_arimoto_te(x_16, y_16; sz = z_16, h = 8, q = q)[1] for q in qs]
+# Weighted Arimoto TE (used internally by block-bootstrap uncertainty) matches raw_arimoto_te under uniform weights
+te_ari_w = weighted_arimoto_te(x_16, y_16, ones(length(x_16)); sz = z_16, h = 8, q = 0.5)
+@printf("Uniform-weighted Arimoto TE on CI counterexample (q = 0.5) = %.4e bits\n", te_ari_w)
+# Proper PMF forecast scores: bounded spherical & half-multiclass Brier losses (lower is better)
+@printf("Sample PMF proper losses: mean spherical = %.4f | mean Brier = %.4f\n",
+        mean(j_sph), mean(j_bri))
 
 # Exact Order-2 Arimoto / Spherical Bayes-Risk Bridge across a sweep of signal strengths
 br_strengths = range(0.0, 0.45; length = 10)
@@ -290,7 +282,7 @@ fig4
 
 ## Summary
 
-With `v0.6.0`, `RenyiTransferEntropy.jl` unites the fast pure-Julia network/uncertainty engine (`BlockBayesianBootstrap`, `Block-BCa`, disjoint-$X$ `BCT`, Gaussian-copula `PIP`) with the five highest-value theoretical primitives from `arte`—**Arimoto–Rényi TE across all $q > 0$**, **exceedance threshold profiles**, **continuous-residualized mid-PIT directional sign tests**, **symmetric step-down max-T + `SeasonalAnomalyShift` surrogates**, and the **order-2 spherical Bayes-risk bridge**—all verified to **0.0–14.0 unit-scale ULP** (`0.0 ULP` on PMF ARTE and `mid_pit`/scores, `0.1 ULP` on `stepdown_maxt`, `8.0 ULP` on `SeasonalAnomalyShift`, and `<= 14.0 ULP` on HAC Wald) against R `arte`.
+`RenyiTransferEntropy.jl` unites a fast, zero-dependency pure-Julia causal-flow and uncertainty engine (`BlockBayesianBootstrap`, `Block-BCa`, disjoint-$X$ `BCT`, Gaussian-copula `PIP`) with the five highest-value theoretical primitives from `arte`—**Arimoto–Rényi TE across all $q > 0$**, **exceedance threshold profiles**, **continuous-residualized mid-PIT directional sign tests**, **symmetric step-down max-T + `SeasonalAnomalyShift` surrogates**, and the **order-2 spherical Bayes-risk bridge**—all verified to **0.0–14.0 unit-scale ULP** (`0.0 ULP` on PMF ARTE and `mid_pit`/scores, `0.1 ULP` on `stepdown_maxt`, `8.0 ULP` on `SeasonalAnomalyShift`, and `<= 14.0 ULP` on HAC Wald) against R `arte`.
 
 ## References
 

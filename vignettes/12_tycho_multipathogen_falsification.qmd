@@ -453,6 +453,8 @@ fig6
 - **Use Rényi $q > 1$ (`1.5–2.0`)** when your data are **zero-inflated** (`Polio` `Dewaved q=2.0`: `6.6×` Near/Far & **`-24.7%` 4w forecast** vs. Shannon's `5.4×` & `-21.2%`), evolve in **slow persistent multi-year waves** (`Hepatitis A`: `257` vs. `218` BH-FDR edges), or follow **recurring bulk hub dynamics** (`P&I` $h=2$w: `-3.27%`; `Scarlet` $h=2,4$w: `-3.41%` / `-3.05%`).
 - **Always pair discrete Rényi $q$-scans with `Deseas_GCop` + `BlockShuffle(52)`** for bin-free robustness—and run an epoch-stationarity check (`TE_train` vs. `TE_test`) before trusting retrospective links for forecasting!
 
+*What's next:* Across Parts I–IV we tested whether transfer entropy differs from zero using surrogate $p$-values—but we have not yet attached **effect-size uncertainty bounds** or **directional probabilities** to causal flows. **Part V (Vignettes 13–15)** introduces nonparametric block-bootstrap intervals, Bayesian Context Trees, and Arimoto–Rényi extensions.
+
 ## References
 
 - van Panhuis, W. G., et al. (2018). Project Tycho 2.0 (Level 2 v1.1.0, CC-BY-4.0). *Zenodo* `https://doi.org/10.5281/zenodo.12608994`

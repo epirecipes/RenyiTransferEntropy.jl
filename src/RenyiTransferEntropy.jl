@@ -29,7 +29,7 @@ export generate_surrogate
 export growth_rate, log1p_diff, seasonal_anomaly, harmonic_phase, rolling_mean, rolling_std
 export causal_ffill_impute, zscore_fit_transform, rank_normal_scores, dewaved_series, renewal_convolve
 export mack_chain_ladder, regularized_chain_ladder, throughput_adjust
-export scan_q, scan_lag, scan_qh, pairwise_te_matrix, screen_predictors
+export scan_q, scan_lag, scan_qh, pairwise_te_matrix, screen_predictors, adjust_pvalues
 export fit_ridge, predict_ridge, build_lagged_design, evaluate_forecasts
 export fit_gam_ridge, predict_gam_ridge, fit_gbm, predict_gbm
 export mse, mae, rmse, tail_mse

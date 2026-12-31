@@ -316,6 +316,8 @@ fig6
 1. **Air-Hub Topology Breaks Nearest-Neighbor Assumptions:** `Graphs.jl` directed networks reveal long-distance metropolitan connections ($r(\text{eTE}, \log D) \approx +0.18$) dominated by high-volume hubs ($\rho_S(\text{Net}, \log \text{Vol}) \approx +0.55$), explaining why `GeoNearest` delivers under `1%` forecast gain.
 2. **Horizon-Specific Rényi Advantage Over Shannon TE:** Both ends of the Rényi spectrum outperform Shannon ($q = 1.0$) on P&I mortality—**$q = 2.0$** dominates short-lead bulk coupling (`h = 2w: -3.27%`, Tail `-12.2%`, plus `+20%` more BH-FDR network edges), while **tail-weighted $q = 0.5$** wins longer-lead epidemic surge early warning (`h = 4w: -3.56%`, Tail `-10.2%` vs. Shannon's `-3.34%` / `-8.7%`).
 
+*What's next:* Both polio and P&I exhibit sharp seasonal waves (and polio is heavily zero-inflated). **Vignette 10** tests **98.8%-complete US Scarlet Fever**, isolating how $q < 1$ and $q > 1$ behave when missingness and zero-inflation are almost absent.
+
 ## References
 
 - van Panhuis, W. G., et al. (2018). Project Tycho 2.0 (Level 2 v1.1.0, CC-BY-4.0). *Zenodo* `https://doi.org/10.5281/zenodo.12608994`

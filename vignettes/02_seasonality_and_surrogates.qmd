@@ -10,7 +10,7 @@ Almost every respiratory, vector-borne, and enteric pathogen fluctuates on an an
 
 Even more subtly, a generic `CircularShift(52)` draws any shift uniformly in `52:(n - 52)`: almost 98% of shifts are **not** multiples of 52 weeks, so `CircularShift` tests a stationary random-phase null rather than a **calendar-aligned seasonal null**.
 
-## Comparing All Seven Surrogate Null Models on Uncoupled Seasonal Series
+## Visualizing What Each Surrogate Preserves (`generate_surrogate`)
 
 `simulate_uncoupled_seasonal_sir` constructs an independent 52-week sinusoidal meteorological series $M_t$ and an independent seasonally forced stochastic SIR epidemic $I_t$ whose **true mechanistic coupling is strictly zero** in both directions. `RenyiTransferEntropy.jl` provides seven explicit null generators, each testing a clearly defined hypothesis:
 
@@ -20,18 +20,51 @@ Even more subtly, a generic `CircularShift(52)` draws any shift uniformly in `52
 - `PhaseRandomize()`: preserves the linear power spectrum via direct DFT, while randomizing interior harmonic phases.
 - **`SeasonalShift(52)`**: shifts strictly by integer multiples of 52 weeks (leaving any trailing partial year fixed) — **preserves exact calendar phase alignment!**
 - **`BlockShuffle(52)`**: permutes complete 52-week year blocks while keeping any trailing partial year fixed — **preserves exact calendar phase alignment with many more distinct permutations!**
-- **`ConditionalShuffle()`**: permutes aligned source states strictly within strata of the conditioning state `(Y_past, [Z_past])` — **tests the exact conditional-independence null $Y_{\text{fut}} \perp X_{\text{past}} \mid (Y_{\text{past}}, Z_{\text{past}})$**.
+- **`ConditionalShuffle()`**: permutes aligned source states strictly within strata of `(Y_past, [Z_past])` — **tests the exact conditional-independence null $Y_{\text{fut}} \perp X_{\text{past}} \mid (Y_{\text{past}}, Z_{\text{past}})$**.
+
+Let's inspect the generated surrogate waveforms directly with `generate_surrogate` alongside a rolling volatility check (`rolling_mean`, `rolling_std`) and compare all seven nulls on the uncoupled seasonal SIR system:
 
 ```{julia}
-using Printf
-using Random
-using Statistics
-using RenyiTransferEntropy
+include("tycho_helpers.jl")
+set_tycho_theme!()
 
 sim = simulate_uncoupled_seasonal_sir(nweeks = 520, seed = 42)
-m = sim.covariate
-y = sim.cases
+m, y = sim.covariate, sim.cases
 
+# Rolling mean & rolling standard deviation expose heteroskedastic seasonal epidemic bursts
+rm_y = rolling_mean(y, 8)
+rs_y = rolling_std(y, 8)
+@printf("Uncoupled seasonal SIR: peak 8-week rolling mean = %.1f, peak rolling SD = %.1f\n",
+        maximum(filter(isfinite, rm_y)), maximum(filter(isfinite, rs_y)))
+
+# Figure 1: Visual comparison of generate_surrogate realizations over the first 4 years (208 weeks)
+rng_vis = MersenneTwister(19)
+m_iid   = generate_surrogate(IIDShuffle(), m, rng_vis)
+m_circ  = generate_surrogate(CircularShift(20), m, rng_vis)
+m_seas  = generate_surrogate(SeasonalShift(52), m, rng_vis)
+m_blk   = generate_surrogate(BlockShuffle(52), m, rng_vis)
+
+wks = 1:208
+fig1 = Figure(size = (960, 420))
+for (idx, (arr, ttl, col)) in enumerate([
+    (m_iid,  "A. IIDShuffle(): Destroys All Temporal & Seasonal Order", PAL.crimson),
+    (m_circ, "B. CircularShift(20): Preserves Wave Shape, Breaks Calendar Phase", PAL.coral),
+    (m_seas, "C. SeasonalShift(52): Exact Calendar-Phase Alignment Preserved", PAL.teal),
+    (m_blk,  "D. BlockShuffle(52): Permutes Whole Years, Exact Phase Preserved", PAL.navy),
+])
+    r, c = divrem(idx - 1, 2)
+    ax = Axis(fig1[r + 1, c + 1]; title = ttl,
+              xlabel = r == 1 ? "Week" : "", ylabel = c == 0 ? "Covariate M_t" : "")
+    lines!(ax, wks, m[wks]; color = (PAL.slate, 0.45), linewidth = 2.0, label = "Original M_t")
+    lines!(ax, wks, arr[wks]; color = col, linewidth = 1.6, linestyle = :solid, label = "Surrogate")
+    idx == 1 && axislegend(ax; position = :rt)
+end
+fig1
+```
+
+Figure 1 makes the mechanism unmistakable: `IIDShuffle` turns the seasonal curve into white noise and `CircularShift` slides its peaks out of phase with the epidemic calendar, whereas **`SeasonalShift(52)`** and **`BlockShuffle(52)`** stay locked to the exact annual cycle! Now let's compare all seven surrogates quantitatively on raw seasonal levels:
+
+```{julia}
 surrogates = [
     ("IIDShuffle()",            IIDShuffle()),
     ("MarkovBlockBootstrap(1)", MarkovBlockBootstrap(1)),
@@ -46,82 +79,75 @@ println("RAW SEASONAL LEVELS (True mechanistic coupling = 0 in BOTH directions):
 println("Surrogate               |  EffTE(M->I) | p(M->I) |  EffTE(I->M) | p(I->M)")
 println("------------------------+--------------+---------+--------------+--------")
 for (label, surr) in surrogates
-    r = renyi_te(
-        m, y;
-        q = 1.0, h = 2, encoder = QuantileBins(3),
-        surrogate = surr, nboot = 100, bidirectional = true,
-        rng = MersenneTwister(123),
-    )
-    r_rev = renyi_te(
-        y, m;
-        q = 1.0, h = 2, encoder = QuantileBins(3),
-        surrogate = surr, nboot = 100, bidirectional = false,
-        rng = MersenneTwister(456),
-    )
+    r = renyi_te(m, y; q = 1.0, h = 2, encoder = QuantileBins(3),
+                 surrogate = surr, nboot = 100, bidirectional = true,
+                 rng = MersenneTwister(123))
+    r_rev = renyi_te(y, m; q = 1.0, h = 2, encoder = QuantileBins(3),
+                     surrogate = surr, nboot = 100, bidirectional = false,
+                     rng = MersenneTwister(456))
     @printf("%-23s |     %+8.4f |  %.4f |     %+8.4f |  %.4f\n",
             label, r.effective_te, r.pvalue, r_rev.effective_te, r_rev.pvalue)
 end
 ```
 
-Notice the sharp separation: `IIDShuffle()`, `MarkovBlockBootstrap(1)`, `CircularShift(52)`, and `PhaseRandomize()` all break calendar alignment on raw seasonal levels and flag spurious coupling—whereas **`SeasonalShift(52)`** and **`BlockShuffle(52)`** preserve the exact 52-week calendar phase and immediately recognize that $M$ and $I$ share only seasonality!
-
 ## Monte Carlo Calibration: Naive vs. Calendar-Locked & Conditioned Nulls
 
-Let's compare false-positive rates across 16 independent replicates of `simulate_uncoupled_seasonal_sir` (nominal $\alpha = 0.05$):
+Let's measure false-positive rates across 16 independent replicates of `simulate_uncoupled_seasonal_sir` (nominal $\alpha = 0.05$):
 
 ```{julia}
 n_rep = 16
-fp_raw_iid = 0
-fp_raw_markov = 0
-fp_year_block = 0
-fp_anom_shift = 0
-fp_cond_phase = 0
+methods_mc = [
+    "Raw + IIDShuffle",
+    "Raw + MarkovBlock(1)",
+    "Raw + BlockShuffle(52)",
+    "Anomaly + SeasonalShift(52)",
+    "Cond(Phase) + CondShuffle",
+]
+fp_counts = zeros(Int, length(methods_mc))
 
 for rep in 1:n_rep
     s = simulate_uncoupled_seasonal_sir(nweeks = 416, seed = 1000 + rep)
     rng = MersenneTwister(2000 + rep)
 
-    r1 = renyi_te(s.covariate, s.cases; q = 1.0, h = 2,
-                  encoder = QuantileBins(3), surrogate = IIDShuffle(), nboot = 60, rng = rng)
-    fp_raw_iid += (r1.pvalue <= 0.05)
+    fp_counts[1] += renyi_te(s.covariate, s.cases; q = 1.0, h = 2, encoder = QuantileBins(3),
+                             surrogate = IIDShuffle(), nboot = 60, rng = rng).pvalue <= 0.05
+    fp_counts[2] += renyi_te(s.covariate, s.cases; q = 1.0, h = 2, encoder = QuantileBins(3),
+                             surrogate = MarkovBlockBootstrap(1), nboot = 60, rng = rng).pvalue <= 0.05
+    fp_counts[3] += renyi_te(s.covariate, s.cases; q = 1.0, h = 2, encoder = QuantileBins(3),
+                             surrogate = BlockShuffle(52), nboot = 60, rng = rng).pvalue <= 0.05
 
-    r2 = renyi_te(s.covariate, s.cases; q = 1.0, h = 2,
-                  encoder = QuantileBins(3), surrogate = MarkovBlockBootstrap(1), nboot = 60, rng = rng)
-    fp_raw_markov += (r2.pvalue <= 0.05)
-
-    # Calendar-aligned year-block shuffle on raw seasonal levels
-    r3 = renyi_te(s.covariate, s.cases; q = 1.0, h = 2,
-                  encoder = QuantileBins(3), surrogate = BlockShuffle(52), nboot = 60, rng = rng)
-    fp_year_block += (r3.pvalue <= 0.05)
-
-    # Seasonal anomalies (2 harmonics) + SeasonalShift(52)
     ma = seasonal_anomaly(s.covariate; period = 52.0, harmonics = 2)
     ya = seasonal_anomaly(log1p_diff(s.cases); period = 52.0, harmonics = 2)
-    r4 = renyi_te(ma, ya; q = 1.0, h = 2,
-                  encoder = QuantileBins(3), surrogate = SeasonalShift(52), nboot = 60, rng = rng)
-    fp_anom_shift += (r4.pvalue <= 0.05)
+    fp_counts[4] += renyi_te(ma, ya; q = 1.0, h = 2, encoder = QuantileBins(3),
+                             surrogate = SeasonalShift(52), nboot = 60, rng = rng).pvalue <= 0.05
 
-    # Growth rates conditioned on 4-bin calendar phase with default ConditionalShuffle()
     phase = harmonic_phase(length(s.cases); period = 52.0, nbins = 4)
-    r5 = conditional_renyi_te(
-        ma, growth_rate(s.cases), phase;
-        q = 1.0, h = 2,
-        encoder = QuantileBins(3), encoder_z = PreEncoded(),
-        nboot = 60, rng = rng,
-    )
-    fp_cond_phase += (r5.pvalue <= 0.05)
+    fp_counts[5] += conditional_renyi_te(ma, growth_rate(s.cases), phase; q = 1.0, h = 2,
+                                         encoder = QuantileBins(3), encoder_z = PreEncoded(),
+                                         nboot = 60, rng = rng).pvalue <= 0.05
 end
 
-println("Monte Carlo Rejection Rate on Uncoupled Seasonal SIR (α = 0.05, $n_rep replicates):")
-@printf("  1. Raw levels + IIDShuffle             : %2d / %2d (%.0f%%)\n", fp_raw_iid,    n_rep, 100 * fp_raw_iid / n_rep)
-@printf("  2. Raw levels + MarkovBlockBootstrap(1): %2d / %2d (%.0f%%)\n", fp_raw_markov, n_rep, 100 * fp_raw_markov / n_rep)
-@printf("  3. Raw levels + BlockShuffle(52)       : %2d / %2d (%.0f%%)\n", fp_year_block, n_rep, 100 * fp_year_block / n_rep)
-@printf("  4. Seasonal anomaly + SeasonalShift(52): %2d / %2d (%.0f%%)\n", fp_anom_shift, n_rep, 100 * fp_anom_shift / n_rep)
-@printf("  5. Cond on phase + ConditionalShuffle(): %2d / %2d (%.0f%%)\n", fp_cond_phase, n_rep, 100 * fp_cond_phase / n_rep)
+fp_pct = 100.0 .* fp_counts ./ n_rep
+for (lbl, cnt, pct) in zip(methods_mc, fp_counts, fp_pct)
+    @printf("  %-28s : %2d / %2d (%.0f%%)\n", lbl, cnt, n_rep, pct)
+end
+@assert fp_counts[3] < fp_counts[1] && fp_counts[4] < fp_counts[1] && fp_counts[5] < fp_counts[1]
 
-@assert fp_year_block < fp_raw_iid
-@assert fp_anom_shift < fp_raw_iid
-@assert fp_cond_phase < fp_raw_iid
+# Figure 2: False-Positive Calibration Cliff Across Surrogate Strategies
+fig2 = Figure(size = (820, 320))
+ax = Axis(fig2[1, 1];
+          title = "Monte Carlo False-Positive Rate on Uncoupled Seasonal SIR (16 Replicates, α = 5%)",
+          ylabel = "False-Positive Rate (%)",
+          xticks = (1:length(methods_mc), methods_mc), xticklabelrotation = 0.16)
+hlines!(ax, [5.0]; color = :black, linestyle = :dash, linewidth = 1.4, label = "Nominal α = 5%")
+cols_fp = [p > 25.0 ? PAL.crimson : PAL.teal for p in fp_pct]
+barplot!(ax, 1:length(methods_mc), fp_pct; color = cols_fp, width = 0.58)
+for (k, pct) in enumerate(fp_pct)
+    text!(ax, k, pct + 2.5; text = @sprintf("%.0f%%", pct), fontsize = 9.0, font = :bold, align = (:center, :bottom))
+end
+ylims!(ax, 0, 114)
+axislegend(ax; position = :rt)
+fig2
 ```
 
 ## Practical Takeaway
@@ -129,8 +155,10 @@ println("Monte Carlo Rejection Rate on Uncoupled Seasonal SIR (α = 0.05, $n_rep
 Always match the surrogate null to the scientific question:
 
 - **Shared annual/biennial seasonality:** use **`SeasonalShift(period)`** or calendar-aligned **`BlockShuffle(period)`**, paired with `seasonal_anomaly` or `conditional_renyi_te(..., harmonic_phase(...))`.
-- **Conditional independence or non-Shannon orders ($q \neq 1$):** use **`ConditionalShuffle()`** (now the automatic default in `conditional_renyi_te` and whenever `q != 1` in `renyi_te`; see Vignette 3).
+- **Conditional independence or non-Shannon orders ($q \neq 1$):** use **`ConditionalShuffle()`** (automatic default in `conditional_renyi_te` and whenever `q != 1` in `renyi_te`).
 - **Stationary non-seasonal autocorrelation:** `CircularShift(min_shift)`.
+
+*What's next:* Seasonality is only one confounder—multi-location outbreaks also share **non-periodic macro epidemic waves**, and conditioning on a third variable exposes both escort bias at $q \neq 1$ and 4D histogram sparsity. **Vignette 3** tackles both with `ConditionalShuffle`, overlap-guarded `dewaved_renyi_te`, and bin-free `gcopula_conditional_te`.
 
 ## References
 

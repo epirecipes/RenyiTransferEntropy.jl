@@ -31,6 +31,7 @@ makedocs(;
         edit_link = "main",
         canonical = "https://epirecip.es/RenyiTransferEntropy.jl",
         assets = String[],
+        collapselevel = 3,
         size_threshold = 600 * 1024,
         size_threshold_warn = 200 * 1024,
     ),

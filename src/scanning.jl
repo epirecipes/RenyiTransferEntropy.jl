@@ -160,3 +160,76 @@ function screen_predictors(
     end
     return rows
 end
+
+"""
+    adjust_pvalues(pvals::AbstractVector{<:Real}; method::Symbol=:bh) -> Vector{Float64}
+    adjust_pvalues(P::AbstractMatrix{<:Real}; method::Symbol=:bh,
+                   ignore_diagonal::Bool=true) -> Matrix{Float64}
+
+Adjust a vector or pairwise matrix of p-values for multiple testing using Benjamini–Hochberg
+FDR (`:bh`, default), Benjamini–Yekutieli FDR (`:by`), or Holm step-down FWER (`:holm`).
+Non-finite entries (`NaN`) are preserved in place and excluded from the family size `m`.
+For square matrices, `ignore_diagonal = true` (default) sets diagonal entries to `NaN` and
+adjusts only the finite off-diagonal pairs.
+"""
+function adjust_pvalues(pvals::AbstractVector{<:Real}; method::Symbol=:bh)
+    method in (:bh, :by, :holm) ||
+        throw(ArgumentError("Unknown p-value adjustment method=$(repr(method)); expected :bh, :by, or :holm."))
+    n = length(pvals)
+    out = fill(NaN, n)
+    idx = Int[]
+    vals = Float64[]
+    @inbounds for i in 1:n
+        v = Float64(pvals[i])
+        if isfinite(v)
+            (0.0 <= v <= 1.0) ||
+                throw(ArgumentError("All finite p-values must lie in [0, 1] (got $v at index $i)."))
+            push!(idx, i)
+            push!(vals, v)
+        end
+    end
+    isempty(vals) && return out
+    adj = if method == :bh
+        _adjust_bh(vals)
+    elseif method == :by
+        _adjust_by(vals)
+    else
+        _adjust_holm(vals)
+    end
+    @inbounds for (k, i) in enumerate(idx)
+        out[i] = adj[k]
+    end
+    return out
+end
+
+function adjust_pvalues(P::AbstractMatrix{<:Real}; method::Symbol=:bh, ignore_diagonal::Bool=true)
+    method in (:bh, :by, :holm) ||
+        throw(ArgumentError("Unknown p-value adjustment method=$(repr(method)); expected :bh, :by, or :holm."))
+    nr, nc = size(P)
+    skip_diag = ignore_diagonal && (nr == nc)
+    out = fill(NaN, nr, nc)
+    coords = Tuple{Int, Int}[]
+    vals = Float64[]
+    @inbounds for j in 1:nc, i in 1:nr
+        (skip_diag && i == j) && continue
+        v = Float64(P[i, j])
+        if isfinite(v)
+            (0.0 <= v <= 1.0) ||
+                throw(ArgumentError("All finite p-values must lie in [0, 1] (got $v at ($i, $j))."))
+            push!(coords, (i, j))
+            push!(vals, v)
+        end
+    end
+    isempty(vals) && return out
+    adj = if method == :bh
+        _adjust_bh(vals)
+    elseif method == :by
+        _adjust_by(vals)
+    else
+        _adjust_holm(vals)
+    end
+    @inbounds for (k, (i, j)) in enumerate(coords)
+        out[i, j] = adj[k]
+    end
+    return out
+end

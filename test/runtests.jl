@@ -220,6 +220,38 @@ using RenyiTransferEntropy
         m_bin = fit_gbm(Xb, xb; n_trees=80, lr=0.1, max_depth=1, subsample=1.0, rng=MersenneTwister(1))
         @test mse(xb, predict_gbm(m_bin, Xb)) < 0.01
 
+        # Differential ridge shrinkage via feature_weights
+        fw = [1.0, 0.25, 0.0, 4.0]
+        m_fw = fit_ridge(X[1:140, :], y[1:140]; λ=10.0, feature_weights=fw)
+        @test m_fw.coef[3] == 0.0
+        # Exact equivalence to manual training standardization + sqrt.(fw) scaling + standardize=false
+        Ztr_man, Zte_man, _, _ = zscore_fit_transform(X[1:140, :], X[141:180, :])
+        Ztr_w = Ztr_man .* sqrt.(fw)'
+        Zte_w = Zte_man .* sqrt.(fw)'
+        m_man = fit_ridge(Ztr_w, y[1:140]; λ=10.0, standardize=false)
+        @test isapprox(predict_ridge(m_fw, X[141:180, :]), predict_ridge(m_man, Zte_w); atol=1e-12)
+        @test isapprox(predict_ridge(fit_ridge(X[1:140, :], y[1:140]; λ=5.0, feature_weights=ones(4)), X[141:180, :]),
+                       predict_ridge(fit_ridge(X[1:140, :], y[1:140]; λ=5.0), X[141:180, :]); atol=1e-12)
+        @test_throws DimensionMismatch fit_ridge(X[1:140, :], y[1:140]; feature_weights=[1.0, 1.0])
+        @test_throws ArgumentError fit_ridge(X[1:140, :], y[1:140]; feature_weights=[1.0, -0.5, 1.0, 1.0])
+
+        # Multiple-testing adjustment: adjust_pvalues (vector + matrix + NaN preservation)
+        pv = [0.005, 0.02, NaN, 0.04, 0.50]
+        q_bh = adjust_pvalues(pv; method=:bh)
+        @test isnan(q_bh[3])
+        @test isapprox(q_bh[[1, 2, 4, 5]], [0.02, 0.04, 4 * 0.04 / 3, 0.50]; atol=1e-12)
+        q_holm = adjust_pvalues(pv; method=:holm)
+        @test isapprox(q_holm[[1, 2, 4, 5]], [0.02, 0.06, 0.08, 0.50]; atol=1e-12)
+        q_by = adjust_pvalues(pv; method=:by)
+        @test all(q_by[[1, 2, 4, 5]] .>= q_bh[[1, 2, 4, 5]] .- 1e-12)
+        Pmat = [1.0 0.01 0.04; 0.20 1.0 NaN; 0.005 0.50 1.0]
+        Qmat = adjust_pvalues(Pmat; method=:bh, ignore_diagonal=true)
+        @test all(isnan, [Qmat[1, 1], Qmat[2, 2], Qmat[3, 3], Qmat[2, 3]])
+        @test isapprox(Qmat[3, 1], 5 * 0.005; atol=1e-12)
+        @test isapprox(Qmat[1, 2], 5 * 0.01 / 2; atol=1e-12)
+        @test_throws ArgumentError adjust_pvalues([0.05, 1.5])
+        @test_throws ArgumentError adjust_pvalues([0.05]; method=:unknown)
+
         # Extension stub guard
         @test_throws ErrorException associations_renyi_te(randn(rng, 50), randn(rng, 50))
     end
