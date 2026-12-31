@@ -198,22 +198,34 @@ using RenyiTransferEntropy
 
     @testset "v0.6.0 Phase 1 + Phase 2 UQ & BCT Regression Guards" begin
         # 1. P0-2: BCT disjoint X-inclusion BF/PIP -> 0 on BOTH i.i.d. and Markov-1 nulls!
-        rng = MersenneTwister(777)
-        s_iid_x = rand(rng, 1:3, 400)
-        s_iid_y = rand(rng, 1:3, 400)
-        b_iid = bct_te_uncertainty(s_iid_x, s_iid_y; q = 1.0, max_lag = 2, encoder = PreEncoded(),
-                                   n_draws = 100, bidirectional = false, rng = MersenneTwister(778))
-        @test b_iid.log_bf10 < -2.0
-        @test b_iid.pip < 0.15
+        # Use n = 1200 (and median over 3 seeds) so test is invariant to Julia 1.10 vs 1.13 RNG streams
+        iid_lbfs = Float64[]; iid_pips = Float64[]
+        m1_lbfs  = Float64[]; m1_pips  = Float64[]
+        for seed in (777, 778, 779)
+            rng = MersenneTwister(seed)
+            s_iid_x = rand(rng, 1:3, 1200)
+            s_iid_y = rand(rng, 1:3, 1200)
+            b_iid = bct_te_uncertainty(s_iid_x, s_iid_y; q = 1.0, max_lag = 2, encoder = PreEncoded(),
+                                       n_draws = 40, bidirectional = false, rng = MersenneTwister(seed + 10))
+            push!(iid_lbfs, b_iid.log_bf10); push!(iid_pips, b_iid.pip)
 
-        s_m1_y = Vector{Int}(undef, 400); s_m1_y[1] = 1
-        for t in 2:400
-            s_m1_y[t] = rand(rng) < 0.7 ? s_m1_y[t - 1] : rand(rng, 1:3)
+            s_m1_y = Vector{Int}(undef, 1200); s_m1_y[1] = 1
+            for t in 2:1200
+                s_m1_y[t] = rand(rng) < 0.7 ? s_m1_y[t - 1] : rand(rng, 1:3)
+            end
+            b_m1 = bct_te_uncertainty(s_iid_x, s_m1_y; q = 1.0, max_lag = 2, encoder = PreEncoded(),
+                                      n_draws = 40, bidirectional = false, rng = MersenneTwister(seed + 20))
+            push!(m1_lbfs, b_m1.log_bf10); push!(m1_pips, b_m1.pip)
         end
-        b_m1 = bct_te_uncertainty(s_iid_x, s_m1_y; q = 1.0, max_lag = 2, encoder = PreEncoded(),
-                                  n_draws = 100, bidirectional = false, rng = MersenneTwister(779))
-        @test b_m1.log_bf10 < -2.0
-        @test b_m1.pip < 0.15
+        @test median(iid_lbfs) < -4.0
+        @test median(iid_pips) < 0.05
+        @test median(m1_lbfs) < -3.0
+        @test median(m1_pips) < 0.10
+        s_iid_x = rand(MersenneTwister(777), 1:3, 400)
+        s_m1_y = Vector{Int}(undef, 400); s_m1_y[1] = 1
+        let rng_m1 = MersenneTwister(778)
+            for t in 2:400; s_m1_y[t] = rand(rng_m1) < 0.7 ? s_m1_y[t - 1] : rand(rng_m1, 1:3); end
+        end
 
         # 2. P0-3: BCT at q != 1 uses leaf-invariant Arimoto entropy & no near-Shannon cancellation
         s_same = rand(MersenneTwister(780), 1:3, 300)
