@@ -13,11 +13,10 @@ vignettes/.quarto/
 vignettes/.gitignore
 **/*.quarto_ipynb
 
-# Large raw downloaded datasets, local scratch & regeneratable experiment outputs
+# Large raw downloaded datasets, local scratch & local-only experiment runs
 /data/
 /lab/
-experiments/*/results/*_per_target.csv
-experiments/*/results/hub_submissions*/
+/experiments/
 
 # OS / editor noise
 .DS_Store

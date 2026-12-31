@@ -20,7 +20,6 @@ A lightweight, pure-Julia (`epirecipes`-style) package for **Rényi Transfer Ent
 - [`vignettes/`](vignettes/) — Progressive 4-part, 15-vignette executable Quarto curriculum ([`vignettes/index.qmd`](vignettes/index.qmd)), from RTE basics and seasonal surrogates to de-waved/Gaussian-copula TE, nowcasting, pre-vaccination UK measles spatial flows, five Project Tycho US surveillance case studies (`Graphs.jl` directed networks + Rényi vs. Shannon benchmarks), nonparametric uncertainty bounds, exact variable-memory Bayesian Context Trees (`BCT`), and Arimoto–Rényi TE / threshold profiles / directional companions with CRAN R & `arte` reference parity.
 - [`test/`](test/) — Mathematical, statistical, and benchmark test suite.
 - [`wiki/`](wiki/) — [Open Knowledge Format (OKF v0.3)](https://github.com/open-knowledge-format/open-knowledge-format/blob/main/SPEC.md) research wiki tracking methods, datasets, hypotheses, experiments, and findings.
-- [`experiments/`](experiments/) — Self-contained, reproducible experiment directories addressing structured hypotheses on synthetic epidemic testbeds, [`BDBV-Modeling-Hub`](https://github.com/InsightNet-US/BDBV-Modeling-Hub), [`NHS-EAD-forecast`](https://github.com/SPHERE-PPL/NHS-EAD-forecast), [`panelPomp::uk_measles`](https://rdrr.io/cran/panelPomp/man/uk_measles.html), and [Project Tycho Level 2](https://zenodo.org/records/12608994).
 
 ## Rendering & Verifying Vignettes
 

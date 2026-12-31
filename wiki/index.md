@@ -38,10 +38,11 @@ license: MIT
 * [H15: Cross-Disease RTE Suitability Survey Across Project Tycho Level 2](hypotheses/h15-tycho-rte-survey.md) - Which Project Tycho US disease panels (Poliomyelitis, Pneumonia & Influenza, Smallpox, Hepatitis A, Scarlet Fever, Measles, and within-city multi-pathogen series) provide the strongest spatial flow and strictly nested forecasting benchmarks for RTE?
 * [H16: Nonparametric Uncertainty Bounds, Directional Probabilities, and Flow-Weighted Forecasting for Rényi TE](hypotheses/h16-nonparametric-te-uncertainty.md) - Do fully nonparametric bootstrap, Block Bayesian Bootstrap, tempered Dirichlet, and Gaussian-copula PIP bounds yield calibrated coverage, directional/topology uncertainty, structural-break diagnostics, and improved out-of-sample forecasting?
 * [H17: Block-BCa vs. Pivotal Bootstraps and Coupled Bayesian Context Tree (BCT) Intervals for Transfer Entropy](hypotheses/h17-bca-and-bct-intervals.md) - Does Efron's Block-BCa improve coverage over pivotal block bootstraps, and do coupled single-tree Bayesian Context Trees (BCT) solve variable-memory lag uncertainty with exact surrogate-free Bayes Factors?
+* [H18: Arimoto–Rényi TE, Mid-PIT Directional Sign, Step-Down Max-T, and Exceedance TE on BDBV Nowcasting & Forecasting](hypotheses/h18-bdbv-arte-ablation.md) - Do the `arte`-ported v0.5.0 primitives (bulk Arimoto $q=2.0$, signed mid-PIT direction, step-down max-T, and presence exceedance TE) improve strictly causal BDBV nowcasting and forecasting beyond our Exp 12 renewal + JKS baseline?
 
 # Experiments
 
-* [Experiments Index](experiments/index.md) - Seventeen reproducible hypothesis-driven experiments stored under `/experiments/`.
+* [Experiments Index](experiments/index.md) - Eighteen reproducible hypothesis-driven experiments stored under `/experiments/`.
 
 # Findings
 
