@@ -167,9 +167,9 @@ t2_v = max.(0.04, 100 .* [tc_pw.r2, tc_ns.r2, tc_st.r2, tc_pcp.r2, l0_pcp.r2])
 t3_v = max.(0.04, 100 .* [tc_pw.r3, tc_ns.r3, tc_st.r3, tc_pcp.r3, l0_pcp.r3])
 enrs = [tc_pw.enr13, tc_ns.enr13, tc_st.enr13, tc_pcp.enr13, l0_pcp.enr13]
 
-barplot!(ax1, (1:5) .- 0.25, t1_v; width = 0.23, color = PAL.navy,  label = "Tier 1: Same pathogen, diff city")
-barplot!(ax1, 1:5,           t2_v; width = 0.23, color = PAL.gold,  label = "Tier 2: Same city, diff pathogen")
-barplot!(ax1, (1:5) .+ 0.25, t3_v; width = 0.23, color = PAL.coral, label = "Tier 3: Cross-city & cross-pathogen (Neg. Ctrl)")
+barplot!(ax1, (1:5) .- 0.25, t1_v; width = 0.23, fillto = 0.03, color = PAL.navy,  label = "Tier 1: Same pathogen, diff city")
+barplot!(ax1, 1:5,           t2_v; width = 0.23, fillto = 0.03, color = PAL.gold,  label = "Tier 2: Same city, diff pathogen")
+barplot!(ax1, (1:5) .+ 0.25, t3_v; width = 0.23, fillto = 0.03, color = PAL.coral, label = "Tier 3: Cross-city & cross-pathogen (Neg. Ctrl)")
 for k in 1:5
     text!(ax1, k, max(t1_v[k], t3_v[k]) * 1.3; text = @sprintf("%.0f×", enrs[k]),
           align = (:center, :bottom), fontsize = 10, font = :bold, color = PAL.navy)
