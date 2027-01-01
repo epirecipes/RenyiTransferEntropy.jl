@@ -17,6 +17,7 @@ export HierarchicalDecompositionResult, BlackwellGarblingResult, CoarseGrainScal
 export ArimotoInfluenceResult, PhaseSplitBCTResult, DirichletArimotoResult, ConfounderSensitivityResult, SequentialEValueResult
 export IPWArimotoResult, RubinMIArimotoResult, ManskiMissingnessResult, OverlapShrinkageResult, ClockWindowTEResult, BridgeNonOverlapResult
 export ContinuousTEResult, PointProcessTEResult, MultivariatePointProcessResult
+export CausalDiscoveryResult
 
 export encode, fit_edges, apply_edges
 export renyi_entropy, weighted_renyi_entropy, raw_renyi_te, raw_conditional_renyi_te
@@ -27,6 +28,7 @@ export hierarchical_arimoto_decomposition, blackwell_garbling_ratio, coarse_grai
 export arimoto_influence_uq, phase_split_bct_te, dirichlet_arimoto_posterior, confounder_sensitivity_bounds, sequential_evalue_te
 export ipw_arimoto_te, rubin_mi_arimoto_te, manski_missingness_bounds, exact_mnar_breakdown_delta, overlap_shrinkage_arimoto_te, clock_window_arimoto_te, bridge_nonoverlap_bounds
 export continuous_arimoto_te, point_process_te, multivariate_point_process_te, simulate_hawkes_pair, simulate_hawkes_network
+export discover_causal_network, simulate_var_network, causal_graph_metrics
 export causal_flow_graph
 export plot_q_spectrum, plot_qh_heatmap, plot_causal_network, plot_mnar_breakdown, plot_point_process_intensity
 export exceedance_te, threshold_profile, stepdown_maxt
@@ -59,6 +61,7 @@ include("composition.jl")
 include("arimoto_uq.jl")
 include("incomplete.jl")
 include("continuous.jl")
+include("discovery.jl")
 include("scanning.jl")
 include("forecasting.jl")
 include("nowcasting.jl")

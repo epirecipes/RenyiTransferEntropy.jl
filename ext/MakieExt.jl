@@ -184,6 +184,103 @@ function RenyiTransferEntropy.plot_causal_network(
                                        title = title, figsize = figsize)
 end
 
+function RenyiTransferEntropy.plot_causal_network(
+    res::CausalDiscoveryResult;
+    alpha::Real = res.alpha,
+    min_te::Real = -Inf,
+    show_lags::Bool = true,
+    include_contemporaneous::Bool = res.include_contemporaneous,
+    title::AbstractString = @sprintf("%s Causal Network (:%s, q=%.2g, L=%d)",
+                                     (include_contemporaneous && res.include_contemporaneous) ? "PCMCI+" : "PCMCI",
+                                     String(res.method), res.q, res.max_lag),
+    figsize::Tuple{Int, Int} = (680, 580),
+)
+    sel = RenyiTransferEntropy._extract_discovery_edges(
+        res; alpha = alpha, min_te = min_te, include_contemporaneous = include_contemporaneous,
+    )
+    M = length(res.names)
+    adj = sel.adjacency
+    W_raw = sel.weights
+    lags = sel.best_lag
+
+    # Compute display weights safely (cap Inf to finite display ceiling so exact deterministic edges render cleanly!)
+    finite_pos = [W_raw[i, j] for i in 1:M, j in 1:M if adj[i, j] && isfinite(W_raw[i, j]) && W_raw[i, j] > 0.0]
+    w_cap = isempty(finite_pos) ? 1.0 : maximum(finite_pos)
+    W_disp = zeros(Float64, M, M)
+    for i in 1:M, j in 1:M
+        adj[i, j] || continue
+        w = W_raw[i, j]
+        W_disp[i, j] = isinf(w) ? w_cap : max(0.0, w)
+    end
+    out_s = vec(sum(W_disp; dims = 2))
+    in_s  = vec(sum(W_disp; dims = 1))
+    net_s = out_s .- in_s
+    wmax = max(maximum(W_disp), 1e-12)
+
+    angles = [pi / 2 - 2pi * (i - 1) / M for i in 1:M]
+    xs = cos.(angles)
+    ys = sin.(angles)
+
+    fig = Makie.Figure(size = figsize, figure_padding = 16)
+    ax = Makie.Axis(fig[1, 1]; title = title, aspect = Makie.DataAspect())
+    Makie.hidedecorations!(ax)
+    Makie.hidespines!(ax)
+    Makie.xlims!(ax, -1.5, 1.5)
+    Makie.ylims!(ax, -1.5, 1.5)
+
+    # Undirected / conflict lag-0 edges (perpendicularly offset if a lagged edge coincides)
+    for (pair_list, col) in ((sel.undirected_pairs, _OI_ORANGE), (sel.conflict_pairs, _OI_RED))
+        for (i, j) in pair_list
+            dx = xs[j] - xs[i]; dy = ys[j] - ys[i]
+            dist = hypot(dx, dy)
+            dist <= 1e-9 && continue
+            ux, uy = dx / dist, dy / dist
+            coinc = adj[i, j] || adj[j, i]
+            off = coinc ? 0.06 : 0.0
+            px, py = -uy * off, ux * off
+            Makie.lines!(ax, [xs[i] + px, xs[j] + px], [ys[i] + py, ys[j] + py];
+                         color = (col, 0.85), linewidth = 2.2, linestyle = :dash)
+        end
+    end
+
+    # Directed edges (solid blue for lagged, solid green for oriented lag-0)
+    for i in 1:M, j in 1:M
+        adj[i, j] || continue
+        w = W_disp[i, j]
+        dx = xs[j] - xs[i]; dy = ys[j] - ys[i]
+        dist = hypot(dx, dy)
+        dist <= 1e-9 && continue
+        ux, uy = dx / dist, dy / dist
+        off = adj[j, i] ? 0.05 : 0.0
+        px, py = -uy * off, ux * off
+        x1 = xs[i] + 0.14 * ux + px
+        y1 = ys[i] + 0.14 * uy + py
+        x2 = xs[j] - 0.16 * ux + px
+        y2 = ys[j] - 0.16 * uy + py
+        lw = 1.4 + 3.6 * (w / wmax)
+        ecol = lags[i, j] == 0 ? _OI_GREEN : _OI_BLUE
+        Makie.lines!(ax, [x1, x2], [y1, y2]; color = (ecol, 0.84), linewidth = lw)
+        Makie.scatter!(ax, [x2], [y2]; color = ecol, marker = :dtriangle,
+                       markersize = 8 + 4 * (w / wmax), rotation = atan(uy, ux) + pi / 2)
+        if show_lags
+            mx = 0.5 * (x1 + x2) - 0.07 * uy
+            my = 0.5 * (y1 + y2) + 0.07 * ux
+            Makie.text!(ax, mx, my; text = @sprintf("τ=%d", lags[i, j]),
+                        align = (:center, :center), fontsize = 10, color = ecol, font = :bold)
+        end
+    end
+
+    cmax = max(maximum(abs, net_s), 1e-9)
+    sc = Makie.scatter!(ax, xs, ys; color = net_s, colormap = :RdBu, colorrange = (-cmax, cmax),
+                        markersize = 26, strokecolor = :black, strokewidth = 1.5)
+    for i in 1:M
+        Makie.text!(ax, 1.26 * xs[i], 1.26 * ys[i]; text = res.names[i],
+                    align = (:center, :center), fontsize = 12, font = :bold)
+    end
+    Makie.Colorbar(fig[1, 2], sc; label = "Net Outflow (Source + / Sink −)")
+    return fig
+end
+
 function RenyiTransferEntropy.plot_mnar_breakdown(
     res::ManskiMissingnessResult;
     title::AbstractString = @sprintf("Manski–Arimoto MNAR Bounds (q=%.2g, h=%d)", res.q, res.h),

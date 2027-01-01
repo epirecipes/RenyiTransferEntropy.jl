@@ -245,6 +245,15 @@ function _nested_fwl_fit(y::Vector{Float64}, C::Matrix{Float64}, X::Matrix{Float
     rss_red = sum(abs2, y_tilde)
 
     X_tilde = X .- Qc * (Qc' * X)
+    # Guard against numerical residual noise when a column of X is collinear with [1, C]
+    nx_cols = size(X, 2)
+    @inbounds for col in 1:nx_cols
+        nx = norm(view(X, :, col))
+        nt = norm(view(X_tilde, :, col))
+        if nt <= 1e-10 * max(1.0, nx)
+            fill!(view(X_tilde, :, col), 0.0)
+        end
+    end
     Qd = _cont_orthonormal_basis(X_tilde)
     df1 = size(Qd, 2)
     r_ful = r_red + df1
@@ -262,12 +271,11 @@ function _nested_fwl_fit(y::Vector{Float64}, C::Matrix{Float64}, X::Matrix{Float
             df1 = df1, Qd = Qd, gamma = gamma, res_ful = res_ful, y_ss = y_ss)
 end
 
-# Time-gap-aware Bartlett / Newey-West HAC Wald statistic for orthonormal FWL score U_t = e_t * Qd[t, :]
-function _fwl_hac_wald_stat(Qd::Matrix{Float64}, gamma::Vector{Float64}, res::Vector{Float64},
-                            times::Vector{Int}, L_hac::Int)
-    n, d = size(Qd)
+# Time-gap-aware Bartlett / Newey-West HAC Wald statistic from a general n × d score matrix U
+function _score_matrix_hac_wald_stat(U::Matrix{Float64}, gamma::Vector{Float64},
+                                     times::Vector{Int}, L_hac::Int)
+    n, d = size(U)
     d == 0 && return 0.0
-    U = Qd .* res # n x d, rows are score vectors u_t
     Omega = U' * U
     if L_hac > 0 && n > 1
         # Accumulate lags strictly by physical time difference |times[i] - times[j]| == ell
@@ -297,27 +305,73 @@ function _fwl_hac_wald_stat(Qd::Matrix{Float64}, gamma::Vector{Float64}, res::Ve
     return sum((proj[i]^2) / vals[i] for i in 1:d)
 end
 
+# Time-gap-aware Bartlett / Newey-West HAC Wald statistic for orthonormal FWL score U_t = e_t * Qd[t, :]
+function _fwl_hac_wald_stat(Qd::Matrix{Float64}, gamma::Vector{Float64}, res::Vector{Float64},
+                            times::Vector{Int}, L_hac::Int)
+    size(Qd, 2) == 0 && return 0.0
+    U = Qd .* res # n x d, rows are score vectors u_t
+    return _score_matrix_hac_wald_stat(U, gamma, times, L_hac)
+end
+
 # Smooth weighted power-mean log contrast for heteroscedastic Arimoto–Rényi TE
-# Given stratum log-SDs L_r, L_f and normalized weights w, computes
+# Given stratum log-SDs L_r, L_f (allowing -Inf for exact zero-variance strata) and
+# normalized weights w, computes:
 #   T^A_q = (log E_w[exp(a * L_r)] - log E_w[exp(a * L_f)]) / (a * ln b)
 # with smooth Taylor transition as a = (1 - q) / q -> 0 (continuous at q = 1!).
+# Note: for 0 < q < 1 (a > 0), a zero-SD full stratum contributes exp(-Inf) = 0 to the
+# denominator, leaving T^A_q strictly FINITE whenever another positive-weight stratum has σ_f > 0!
 function _weighted_arimoto_sd_contrast(Lr::Vector{Float64}, Lf::Vector{Float64},
-                                       w::Vector{Float64}, a::Float64, inv_lb::Float64)
+                                       w::Vector{Float64}, a::Float64, inv_lb::Float64;
+                                       clamp_zero::Bool = true)
+    # Check degenerate -Inf (zero-SD) strata cleanly
+    any_f_zero = any(i -> w[i] > 0.0 && Lf[i] == -Inf, eachindex(w))
+    any_r_zero = any(i -> w[i] > 0.0 && Lr[i] == -Inf, eachindex(w))
+    all_f_zero = all(i -> w[i] == 0.0 || Lf[i] == -Inf, eachindex(w))
+    all_r_zero = all(i -> w[i] == 0.0 || Lr[i] == -Inf, eachindex(w))
+
+    if all_r_zero && all_f_zero
+        return 0.0
+    end
     if abs(a) < 1e-5
+        # q ≈ 1: log-geometric mean diverges if any positive-weight stratum has σ_f = 0 < σ_r
+        if any_f_zero || any_r_zero
+            has_strict = any(i -> w[i] > 0.0 && Lf[i] == -Inf && Lr[i] > -Inf, eachindex(w))
+            return has_strict ? Inf : 0.0
+        end
         mr = sum(w[i] * Lr[i] for i in eachindex(w))
         mf = sum(w[i] * Lf[i] for i in eachindex(w))
         vr = sum(w[i] * (Lr[i] - mr)^2 for i in eachindex(w))
         vf = sum(w[i] * (Lf[i] - mf)^2 for i in eachindex(w))
         val = ((mr + 0.5 * a * vr) - (mf + 0.5 * a * vf)) * inv_lb
-        return max(0.0, val)
+        return clamp_zero ? max(0.0, val) : val
+    elseif a > 0.0
+        # 0 < q < 1: σ^a -> 0 when L == -Inf; finite unless ALL full strata vanish while some reduced > 0
+        if all_f_zero
+            return all_r_zero ? 0.0 : Inf
+        end
+        ar = [w[i] > 0.0 ? a * Lr[i] : -Inf for i in eachindex(w)]
+        af = [w[i] > 0.0 ? a * Lf[i] : -Inf for i in eachindex(w)]
+        mr = maximum(ar)
+        mf = maximum(af)
+        gr = mr + log(sum(w[i] > 0.0 && ar[i] > -Inf ? w[i] * exp(ar[i] - mr) : 0.0 for i in eachindex(w)))
+        gf = mf + log(sum(w[i] > 0.0 && af[i] > -Inf ? w[i] * exp(af[i] - mf) : 0.0 for i in eachindex(w)))
+        val = ((gr - gf) / a) * inv_lb
+        return clamp_zero ? max(0.0, val) : val
     else
+        # q > 1 (a < 0): σ^a -> +Inf when L == -Inf (since a < 0)
+        if any_f_zero
+            return any_r_zero ? 0.0 : Inf
+        elseif any_r_zero
+            return 0.0
+        end
         ar = a .* Lr
         af = a .* Lf
         mr = maximum(ar)
         mf = maximum(af)
         gr = mr + log(sum(w[i] * exp(ar[i] - mr) for i in eachindex(w)))
         gf = mf + log(sum(w[i] * exp(af[i] - mf) for i in eachindex(w)))
-        return max(0.0, ((gr - gf) / a) * inv_lb)
+        val = ((gr - gf) / a) * inv_lb
+        return clamp_zero ? max(0.0, val) : val
     end
 end
 

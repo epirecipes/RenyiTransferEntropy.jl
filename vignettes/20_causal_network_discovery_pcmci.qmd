@@ -1,0 +1,219 @@
+---
+title: "20. Automated Multivariate Causal Graph Discovery (Arimoto–Rényi PCMCI+)"
+subtitle: "Iterative Parent Pruning, Momentary Conditional Independence, Contemporaneous Orientation, and Tail-Weighted Nonlinear Network Discovery"
+format:
+  html:
+    toc: true
+    code-fold: false
+    embed-resources: true
+    theme: cosmo
+    html-math-method: katex
+engine: julia
+julia:
+  exeflags: ["--project=@."]
+---
+
+## Overview
+
+Pairwise transfer entropy (`pairwise_te_matrix`) is fast and interpretable for exploratory screening, but on multivariate surveillance panels ($M = 6\text{–}50$ regions, clinics, or concurrent pathogens) it inevitably conflates **direct transmission** with:
+
+- **Indirect chains** ($A_{t-2} \to B_{t-1} \to C_t$),
+- **Shared drivers / forks** ($B_t \leftarrow A_{t-1} \to C_t$),
+- **Strong autocorrelation** in uncoupled regions ($\phi \approx 0.85$), and
+- **Same-step contemporaneous cascades** within a reporting interval ($\tau = 0$).
+
+`discover_causal_network` implements **Arimoto–Rényi PCMCI / PCMCI+** (Runge et al. 2019; Runge 2020) in zero-dependency pure Julia, seamlessly integrated with `TablesExt`, `GraphsExt`, and `MakieExt`:
+
+1. **Stage 1 (`PC_1`):** Discovers a compact superset of lagged parents $\hat{\mathcal{P}}(X_t^j)$ for each node $j$ via order-independent iterative conditioning (`pc_alpha`, always retaining self-history autolags).
+2. **Stage 2 / 3 (MCI & Joint PCMCI+ Skeleton):** Tests each candidate link $(i, \tau) \to j$ conditioned on **both** target parents $\hat{\mathcal{P}}(X_t^j)\setminus\{(i,\tau)\}$ and time-shifted source parents $\hat{\mathcal{P}}_{p_X}(X_{t-\tau}^i)$. When `include_contemporaneous = true`, searches contemporaneous subsets $S_0 \subseteq \mathrm{adj}_0$ jointly for both lag-0 and lagged links, recording complete separating sets for conservative collider orientation (`collider_rule = :conservative`) and order-independent Meek R1–R3 closure.
+3. **Stage 4 (Multiplicity & Extensions):** Applies joint or separate BH/BY/Holm multiplicity control and returns a `CausalDiscoveryResult` directly consumable by `causal_flow_graph`, `plot_causal_network`, `Tables.rows`, and `causal_graph_metrics`.
+
+```{julia}
+using Random, Statistics, LinearAlgebra, Printf
+using Tables, Graphs, CairoMakie
+using RenyiTransferEntropy
+```
+
+## 1. Lagged PCMCI vs. Pairwise TE on a 6-Node Surveillance Network
+
+We simulate a 6-node regional VAR(2) network using `simulate_var_network`:
+
+- **Fork:** `Hub → East` ($\tau = 1$) and `Hub → West` ($\tau = 1$)
+- **Chain:** `Hub → East → South` ($\tau = 1$ each)
+- **Multi-lag collider:** `South` ($\tau = 1$) and `West` ($\tau = 2$) both drive `Clinic`
+- **Autocorrelated null:** `Isolated` evolves independently with strong persistence ($\phi = 0.85$)
+
+```{julia}
+names6 = ["Hub", "East", "West", "South", "Clinic", "Isolated"]
+M = length(names6)
+A1 = zeros(M, M); A2 = zeros(M, M)
+for i in 1:5; A1[i, i] = 0.55; end
+A1[6, 6] = 0.85
+A1[2, 1] = 0.50  # Hub -> East (lag 1)
+A1[3, 1] = 0.50  # Hub -> West (lag 1)
+A1[4, 2] = 0.55  # East -> South (lag 1)
+A1[5, 4] = 0.50  # South -> Clinic (lag 1)
+A2[5, 3] = 0.45  # West -> Clinic (lag 2)
+
+X6 = simulate_var_network([A1, A2], 900; sigma = 0.7, rng = MersenneTwister(2025))
+tbl6 = NamedTuple{Tuple(Symbol.(names6))}(Tuple(X6[:, j] for j in 1:M))
+
+truth6 = falses(M, M)
+for (s, t) in [(1, 2), (1, 3), (2, 4), (4, 5), (3, 5)]
+    truth6[s, t] = true
+end
+
+# Compare naive pairwise TE (lag 1) against automated Arimoto–Rényi PCMCI
+pw6 = pairwise_te_matrix(tbl6; q = 1.0, h = 1, nboot = 99, rng = MersenneTwister(11))
+pcmci6 = discover_causal_network(tbl6; max_lag = 2, method = :gaussian_copula, alpha = 0.05, adjust = :bh)
+
+pw_padj = adjust_pvalues(pw6.pvalue; method = :bh, ignore_diagonal = true)
+pw_adj = BitMatrix(pw_padj[i, j] <= 0.05 && pw6.effective_te[i, j] > 0.0 && i != j for i in 1:M, j in 1:M)
+
+m_pw = causal_graph_metrics(pw_adj, truth6)
+m_pc = causal_graph_metrics(pcmci6, truth6)
+println(pcmci6)
+@printf("Naive Pairwise TE (h=1): TP=%d FP=%d FN=%d | Precision=%.2f Recall=%.2f F1=%.2f SHD=%d\n",
+        m_pw.tp, m_pw.fp, m_pw.fn, m_pw.precision, m_pw.recall, m_pw.f1, m_pw.shd)
+@printf("Arimoto–Rényi PCMCI:     TP=%d FP=%d FN=%d | Precision=%.2f Recall=%.2f F1=%.2f SHD=%d\n",
+        m_pc.tp, m_pc.fp, m_pc.fn, m_pc.precision, m_pc.recall, m_pc.f1, m_pc.shd)
+```
+
+Exporting discovered links via `TablesExt` and inspecting node roles via `GraphsExt`:
+
+```{julia}
+sig_rows = filter(r -> r.significant, collect(Tables.rows(pcmci6)))
+for r in sig_rows
+    @printf("  %-8s -> %-8s (τ=%d) | TE_deb=%.4f bits, p_adj=%.3g\n",
+            r.source, r.target, r.lag, r.te_debiased, r.pvalue_adj)
+end
+
+g6 = causal_flow_graph(pcmci6)
+println("\nGraphs.SimpleDiGraph edges: ", Graphs.ne(g6.graph),
+        " | Top hub: ", g6.names[g6.hub_order[1]],
+        " | Top sink: ", g6.names[g6.hub_order[end]])
+```
+
+```{julia}
+#| fig-cap: "Arimoto–Rényi PCMCI recovers the exact 5-edge regional network (including the lag-2 West → Clinic corridor) while pruning the Hub → South chain, East ↔ West fork, and Isolated high-persistence node."
+plot_causal_network(pcmci6; title = "PCMCI Regional Surveillance Network (M=6, max_lag=2)")
+```
+
+## 2. Contemporaneous & Lagged Discovery with Full PCMCI+
+
+When reporting intervals are weekly (or rapid clinical progression happens inside a single step), causal cascades combine lagged and contemporaneous ($\tau = 0$) edges. Consider a **two-mediator surveillance diamond**:
+
+$$\text{Wastewater}_{t-1} \longrightarrow \bigl\{\text{ED}_t, \; \text{Lab}_t\bigr\} \longrightarrow \text{Hosp}_t.$$
+
+Conditioning on either `ED` or `Lab` alone leaves an open path from `Wastewater_{t-1}` to `Hosp_t`. Because `discover_causal_network(..., include_contemporaneous = true)` runs a **joint lagged + contemporaneous skeleton search** over multi-node subsets $S_0 \subseteq \mathrm{adj}_0(\text{Hosp})$, it tests $\text{Wastewater}_{t-1} \perp \text{Hosp}_t \mid \{\text{ED}_t, \text{Lab}_t\}$, prunes the spurious direct lagged link, and orients both contemporaneous edges `ED → Hosp` and `Lab → Hosp` at $\tau = 0$.
+
+```{julia}
+rng_d = MersenneTwister(7)
+nd = 2000
+ww = randn(rng_d, nd)
+ed = circshift(ww, 1) .+ randn(rng_d, nd)
+lab = circshift(ww, 1) .+ randn(rng_d, nd)
+hosp = ed .+ lab .+ randn(rng_d, nd)
+
+tbl_diam = (Wastewater = ww, ED = ed, Lab = lab, Hosp = hosp)
+res_plus = discover_causal_network(
+    tbl_diam; max_lag = 1, include_contemporaneous = true,
+    alpha = 0.01, pc_alpha = 0.01, adjust = :bh,
+)
+println(res_plus)
+for r in filter(x -> x.significant, collect(Tables.rows(res_plus)))
+    @printf("  %-10s -> %-6s (τ=%d, %s) | TE_deb=%.4f bits, p_adj=%.3g\n",
+            r.source, r.target, r.lag, String(r.edge_type), r.te_debiased, r.pvalue_adj)
+end
+```
+
+```{julia}
+#| fig-cap: "Full PCMCI+ joint lagged + contemporaneous discovery on the two-mediator surveillance diamond: Wastewater_{t-1} → ED_t and Lab_t (blue, τ=1) feed into Hosp_t (green, τ=0), while the spurious direct Wastewater_{t-1} → Hosp_t edge is pruned."
+plot_causal_network(res_plus; title = "PCMCI+ Two-Mediator Surveillance Diamond")
+```
+
+## 3. Tail-Weighted Heteroscedastic (`q ≠ 1`) & Nonlinear KSG-1 Discovery
+
+### Surge-Regime Heteroscedastic Discovery (`q = 0.5` vs `q = 2.0`)
+
+Under homoscedastic Gaussian innovations, continuous Arimoto–Rényi TE is invariant to $q$. When predictability is concentrated in high-volatility **epidemic surge regimes**, setting `heteroscedastic_strata = 2` stratifies each target node by its own past state and evaluates the exact heteroscedastic Arimoto–Rényi contrast with joint cross-stratum Bartlett HAC inference: low $q < 1$ amplifies surge-regime variance reductions relative to $q > 1$.
+
+```{julia}
+rng_h = MersenneTwister(401)
+nh = 1400
+X_het = zeros(nh, 3)
+for t in 2:nh
+    X_het[t, 1] = 0.5 * X_het[t - 1, 1] + 0.8 * randn(rng_h)
+    if X_het[t - 1, 2] > 0.0
+        X_het[t, 2] = 0.4 * X_het[t - 1, 2] + 0.90 * X_het[t - 1, 1] + 1.2 * randn(rng_h)
+    else
+        X_het[t, 2] = 0.4 * X_het[t - 1, 2] + 0.35 * randn(rng_h)
+    end
+    X_het[t, 3] = 0.45 * X_het[t - 1, 3] + 0.50 * X_het[t - 1, 2] + 0.6 * randn(rng_h)
+end
+
+r_q05 = discover_causal_network(X_het; names = ["Driver", "SurgeNode", "Downstream"],
+                                max_lag = 1, q = 0.5, heteroscedastic_strata = 2, alpha = 0.05)
+r_q20 = discover_causal_network(X_het; names = ["Driver", "SurgeNode", "Downstream"],
+                                max_lag = 1, q = 2.0, heteroscedastic_strata = 2, alpha = 0.05)
+@printf("Driver -> SurgeNode debiased Arimoto TE: q=0.5 -> %.4f bits vs. q=2.0 -> %.4f bits\n",
+        r_q05.te_debiased[1, 2, 1], r_q20.te_debiased[1, 2, 1])
+```
+
+### Non-Monotone Nonlinear Couplings with KSG-1 (`method = :knn`)
+
+Symmetric nonlinear forcing (e.g., extreme-temperature anomaly $X_t^2 - 1$ triggering an outbreak) has zero linear correlation and is invisible to `:gaussian_copula`. Switching to `method = :knn` runs tie-safe Frenzel–Pompe KSG-1 conditional mutual information with Runge (2018) local conditional permutation surrogates:
+
+```{julia}
+A1_nl = [0.3 0.0 0.0; 0.0 0.3 0.0; 0.0 0.6 0.3]
+X_nl = simulate_var_network(
+    [A1_nl], 450; sigma = 0.45,
+    nonlinear_edges = [(1, 2, 1, x -> 0.85 * (x^2 - 1.0))],
+    rng = MersenneTwister(501),
+)
+r_lin = discover_causal_network(X_nl; names = ["Climate", "Cases", "Hosp"], max_lag = 1, method = :gaussian_copula)
+r_knn = discover_causal_network(X_nl; names = ["Climate", "Cases", "Hosp"], max_lag = 1,
+                                method = :knn, k_nn = 5, k_perm = 5, n_surr = 149, rng = MersenneTwister(502))
+println("Gaussian-copula detects Climate -> Cases: ", r_lin.adjacency[1, 2])
+println("KSG-1 (:knn)    detects Climate -> Cases: ", r_knn.adjacency[1, 2],
+        " | Cases -> Hosp: ", r_knn.adjacency[2, 3],
+        " | Prunes indirect Climate -> Hosp: ", !r_knn.adjacency[1, 3])
+```
+
+## 4. Scaling to a 15-Node Spatial Surveillance Network
+
+Because `:gaussian_copula` precomputes column normal scores once and solves nested projections via pivoted QR, `discover_causal_network` scales cleanly to $M = 15\text{–}50$ regions in under a second:
+
+```{julia}
+M15 = 15
+A1_15 = Matrix{Float64}(0.50 * I, M15, M15)
+A2_15 = zeros(M15, M15)
+true15 = [
+    (1, 2, 1), (1, 3, 1), (2, 4, 1), (2, 5, 1), (3, 6, 1), (3, 7, 2),
+    (4, 8, 1), (5, 9, 2), (6, 10, 1), (7, 11, 1), (8, 12, 1), (9, 13, 1),
+]
+truth15 = falses(M15, M15)
+for (s, t, lag) in true15
+    lag == 1 ? (A1_15[t, s] = 0.50) : (A2_15[t, s] = 0.45)
+    truth15[s, t] = true
+end
+X15 = simulate_var_network([A1_15, A2_15], 600; sigma = 0.65, rng = MersenneTwister(601))
+names15 = [@sprintf("R%02d", i) for i in 1:M15]
+
+t_elapsed = @elapsed r15 = discover_causal_network(X15; names = names15, max_lag = 2, alpha = 0.05, adjust = :bh)
+m15 = causal_graph_metrics(r15, truth15)
+@printf("M=15 VAR(2) discovery in %.2fs (%d CI tests): Precision=%.2f Recall=%.2f F1=%.2f FDR=%.2f SHD=%d\n",
+        t_elapsed, r15.n_tests, m15.precision, m15.recall, m15.f1, m15.fdr, m15.shd)
+```
+
+```{julia}
+#| fig-cap: "Recovered 15-region VAR(2) spatial surveillance network via Arimoto–Rényi PCMCI (τ=1 and τ=2 corridors annotated automatically)."
+plot_causal_network(r15; title = "15-Region Spatial Network Discovery (PCMCI, max_lag=2)", figsize = (740, 620))
+```
+
+## Summary
+
+- Use `discover_causal_network(X; max_lag=..., method=:gaussian_copula)` as the default automated causal graph discovery engine for $M = 5\text{–}50$ spatial or multi-pathogen panels.
+- Set `include_contemporaneous = true` for full **PCMCI+** whenever same-step ($\tau = 0$) links or multi-mediator diamonds are plausible (`collider_rule = :conservative` guards against weak-chain false colliders).
+- Set `heteroscedastic_strata >= 2` with $q < 1$ to emphasize surge-regime predictability, `method = :knn` ($q = 1$) to capture non-monotone nonlinear forcings, or `method = :discrete` for symbolic/hurdle-encoded order-$q$ networks.
+- Pass `CausalDiscoveryResult` directly into `causal_flow_graph`, `plot_causal_network`, `Tables.rows`, and `causal_graph_metrics`.

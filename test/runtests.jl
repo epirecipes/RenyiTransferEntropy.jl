@@ -386,4 +386,5 @@ using RenyiTransferEntropy
     include("test_composition_and_uq.jl")
     include("test_incomplete.jl")
     include("test_continuous.jl")
+    include("test_discovery.jl")
 end

@@ -92,4 +92,40 @@ function RenyiTransferEntropy.causal_flow_graph(
     )
 end
 
+function RenyiTransferEntropy.causal_flow_graph(
+    res::CausalDiscoveryResult;
+    alpha::Real = res.alpha,
+    min_te::Real = -Inf,
+    include_contemporaneous::Bool = res.include_contemporaneous,
+)
+    sel = RenyiTransferEntropy._extract_discovery_edges(
+        res; alpha = alpha, min_te = min_te, include_contemporaneous = include_contemporaneous,
+    )
+    M = length(res.names)
+    g = Graphs.SimpleDiGraph(M)
+    for i in 1:M, j in 1:M
+        sel.adjacency[i, j] && Graphs.add_edge!(g, i, j)
+    end
+    W = sel.weights
+    # Compute finite-safe node strengths (preserving Inf if an exact deterministic edge exists)
+    out_s = [sum(sel.adjacency[i, j] ? W[i, j] : 0.0 for j in 1:M) for i in 1:M]
+    in_s  = [sum(sel.adjacency[i, j] ? W[i, j] : 0.0 for i in 1:M) for j in 1:M]
+    net_s = out_s .- in_s
+    hub_order = sortperm(net_s; by = v -> isnan(v) ? -Inf : v, rev = true)
+
+    return (
+        graph = g,
+        names = copy(res.names),
+        weights = W,
+        best_lag = sel.best_lag,
+        pvalues_adj = sel.pvalues_adj,
+        undirected_pairs = sel.undirected_pairs,
+        conflict_pairs = sel.conflict_pairs,
+        out_strength = out_s,
+        in_strength = in_s,
+        net_strength = net_s,
+        hub_order = hub_order,
+    )
+end
+
 end # module GraphsExt

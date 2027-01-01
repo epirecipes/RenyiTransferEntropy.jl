@@ -5,10 +5,12 @@
 
 """
     causal_flow_graph(res; alpha=0.05, adjust=:bh, min_te=0.0, use_net=false)
+    causal_flow_graph(res::CausalDiscoveryResult; alpha=res.alpha, min_te=-Inf,
+                      include_contemporaneous=res.include_contemporaneous)
 
 Construct a directed weighted `Graphs.SimpleDiGraph` from a `PairwiseTEResult`,
-`MultivariatePointProcessResult`, or `(te_matrix, p_matrix)` pair. Requires loading
-`Graphs.jl` (`using Graphs`) to activate `GraphsExt`.
+`MultivariatePointProcessResult`, `CausalDiscoveryResult`, or `(te_matrix, p_matrix)` pair.
+Requires loading `Graphs.jl` (`using Graphs`) to activate `GraphsExt`.
 """
 function causal_flow_graph end
 
@@ -30,10 +32,13 @@ function plot_qh_heatmap end
 
 """
     plot_causal_network(res; alpha=0.05, adjust=:bh, min_te=0.0, kwargs...)
+    plot_causal_network(res::CausalDiscoveryResult; alpha=res.alpha, min_te=-Inf,
+                        show_lags=true, include_contemporaneous=res.include_contemporaneous, kwargs...)
 
-Plot a directed causal flow network diagram from a `PairwiseTEResult` or
-`MultivariatePointProcessResult`. Requires loading a Makie backend (e.g., `using CairoMakie`)
-to activate `MakieExt`.
+Plot a directed causal flow network diagram from a `PairwiseTEResult`,
+`MultivariatePointProcessResult`, or `CausalDiscoveryResult` (including lag annotations
+and contemporaneous undirected/directed links). Requires loading a Makie backend
+(e.g., `using CairoMakie`) to activate `MakieExt`.
 """
 function plot_causal_network end
 

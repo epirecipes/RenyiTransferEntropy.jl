@@ -110,6 +110,24 @@ function RenyiTransferEntropy.screen_predictors(
     return screen_predictors(X, y; names = String.(cnames), kwargs...)
 end
 
+function RenyiTransferEntropy.discover_causal_network(
+    tbl;
+    cols::Union{Nothing, AbstractVector} = nothing,
+    kwargs...,
+)
+    Tables.istable(tbl) || throw(MethodError(discover_causal_network, (tbl,)))
+    tcols = Tables.columns(tbl)
+    cnames = if cols === nothing
+        [c for c in Tables.columnnames(tcols) if eltype(Tables.getcolumn(tcols, c)) <: Union{Missing, Real}]
+    else
+        Symbol.(cols)
+    end
+    length(cnames) >= 2 || throw(ArgumentError("Need at least 2 numeric columns in table (got $(length(cnames)))."))
+    vecs = [Float64[(v === missing ? NaN : Float64(v)) for v in Tables.getcolumn(tcols, c)] for c in cnames]
+    X = reduce(hcat, vecs)
+    return discover_causal_network(X; names = String.(cnames), kwargs...)
+end
+
 # -------------------------------------------------------------------------
 # Tables.jl output interface for PairwiseTEResult, MultivariatePointProcessResult, QHProfile
 # -------------------------------------------------------------------------
@@ -175,6 +193,62 @@ function Tables.rows(p::QHProfile)
             zscore = p.zscore[iq, ih],
             pvalue = p.pvalue[iq, ih],
         ))
+    end
+    return out
+end
+
+Tables.istable(::Type{CausalDiscoveryResult}) = true
+Tables.rowaccess(::Type{CausalDiscoveryResult}) = true
+function Tables.rows(r::CausalDiscoveryResult)
+    M = length(r.names)
+    L = r.max_lag
+    out = NamedTuple{(:source, :target, :lag, :edge_type, :te, :te_debiased, :pvalue, :pvalue_adj, :significant),
+                     Tuple{String, String, Int, Symbol, Float64, Float64, Float64, Float64, Bool}}[]
+    sizehint!(out, M * (M - 1) * L + (r.include_contemporaneous ? M * (M - 1) ÷ 2 : 0))
+    for i in 1:M, j in 1:M
+        i == j && continue
+        for lag in 1:L
+            pa = r.pvalue_adj[i, j, lag]
+            sig = isfinite(pa) && pa <= r.alpha
+            push!(out, (
+                source = r.names[i],
+                target = r.names[j],
+                lag = lag,
+                edge_type = sig ? :directed : :none,
+                te = r.te[i, j, lag],
+                te_debiased = r.te_debiased[i, j, lag],
+                pvalue = r.pvalue[i, j, lag],
+                pvalue_adj = pa,
+                significant = sig,
+            ))
+        end
+    end
+    if r.include_contemporaneous
+        for i in 1:M, j in (i + 1):M
+            gij = r.contemp_graph[i, j]
+            gji = r.contemp_graph[j, i]
+            pa = r.contemp_pvalue_adj[i, j]
+            sig = isfinite(pa) && pa <= r.alpha && (gij !== :none || gji !== :none)
+            if gij === :directed
+                push!(out, (
+                    source = r.names[i], target = r.names[j], lag = 0, edge_type = :directed,
+                    te = r.contemp_te[i, j], te_debiased = r.contemp_te_debiased[i, j],
+                    pvalue = r.contemp_pvalue[i, j], pvalue_adj = pa, significant = sig,
+                ))
+            elseif gji === :directed
+                push!(out, (
+                    source = r.names[j], target = r.names[i], lag = 0, edge_type = :directed,
+                    te = r.contemp_te[j, i], te_debiased = r.contemp_te_debiased[j, i],
+                    pvalue = r.contemp_pvalue[j, i], pvalue_adj = pa, significant = sig,
+                ))
+            else
+                push!(out, (
+                    source = r.names[i], target = r.names[j], lag = 0, edge_type = gij,
+                    te = r.contemp_te[i, j], te_debiased = r.contemp_te_debiased[i, j],
+                    pvalue = r.contemp_pvalue[i, j], pvalue_adj = pa, significant = sig,
+                ))
+            end
+        end
     end
     return out
 end
