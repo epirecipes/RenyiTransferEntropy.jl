@@ -1,0 +1,55 @@
+# Public stub functions implemented by Julia 1.9+ weak-dependency package extensions:
+#   - `ext/GraphsExt.jl` (loaded when `using Graphs`)
+#   - `ext/MakieExt.jl`  (loaded when `using Makie` / `CairoMakie` / `GLMakie` / `WGLMakie`)
+#   - `ext/TablesExt.jl` (loaded when `using Tables` / `DataFrames` / `CSV`)
+
+"""
+    causal_flow_graph(res; alpha=0.05, adjust=:bh, min_te=0.0, use_net=false)
+
+Construct a directed weighted `Graphs.SimpleDiGraph` from a `PairwiseTEResult`,
+`MultivariatePointProcessResult`, or `(te_matrix, p_matrix)` pair. Requires loading
+`Graphs.jl` (`using Graphs`) to activate `GraphsExt`.
+"""
+function causal_flow_graph end
+
+"""
+    plot_q_spectrum(results; kwargs...)
+
+Plot Rényi/Arimoto transfer entropy across orders `q` with surrogate uncertainty bands.
+Requires loading a Makie backend (e.g., `using CairoMakie`) to activate `MakieExt`.
+"""
+function plot_q_spectrum end
+
+"""
+    plot_qh_heatmap(profile::QHProfile; metric=:effective_te, alpha=0.05, kwargs...)
+
+Plot a 2D heatmap of transfer entropy across Rényi orders `q` and forecast horizons `h`.
+Requires loading a Makie backend (e.g., `using CairoMakie`) to activate `MakieExt`.
+"""
+function plot_qh_heatmap end
+
+"""
+    plot_causal_network(res; alpha=0.05, adjust=:bh, min_te=0.0, kwargs...)
+
+Plot a directed causal flow network diagram from a `PairwiseTEResult` or
+`MultivariatePointProcessResult`. Requires loading a Makie backend (e.g., `using CairoMakie`)
+to activate `MakieExt`.
+"""
+function plot_causal_network end
+
+"""
+    plot_mnar_breakdown(res::ManskiMissingnessResult; kwargs...)
+
+Plot the Manski–Arimoto MNAR partial-identification envelope `[lower, upper]` across
+missingness fractions `δ`, marking observed missingness `δ_obs`, exact universal breakdown
+`δ*`, and the Sibson closed-form bound `δ_Sibson`. Requires loading a Makie backend.
+"""
+function plot_mnar_breakdown end
+
+"""
+    plot_point_process_intensity(tx, ty, res::PointProcessTEResult; n_grid=400, kwargs...)
+
+Plot source and target event rasters alongside fitted full `λ_{Y|Y,X}(t)` and reduced
+`λ_{Y|Y}(t)` Hawkes conditional intensity trajectories. Requires loading a Makie backend.
+"""
+function plot_point_process_intensity end

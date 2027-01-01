@@ -10,11 +10,12 @@ Pkg.add(url = "https://github.com/epirecipes/RenyiTransferEntropy.jl")
 using RenyiTransferEntropy
 ```
 
-To enable continuous nearest-neighbor (`Kraskov` / `LeonenkoProzantoSavani`) and binning estimators via the optional weak-dependency extension (`ext/AssociationsExt.jl`), install and load `Associations.jl` alongside `RenyiTransferEntropy.jl`:
+To enable optional weak-dependency extensions (`AssociationsExt`, `TablesExt`, `GraphsExt`, `MakieExt`), simply load the corresponding package alongside `RenyiTransferEntropy.jl`:
 
 ```julia
 using RenyiTransferEntropy
-using Associations
+using Tables, Graphs, CairoMakie   # activates TablesExt, GraphsExt, MakieExt
+using Associations                 # activates AssociationsExt
 ```
 
 ## Highlights
@@ -28,8 +29,8 @@ using Associations
 - **Arimoto–Rényi TE, Threshold Profiles & Directional Sign (`v0.6.0`):** `arimoto_te` (exact zero under conditional independence $\forall q > 0$), `exceedance_te`, `threshold_profile`, permutation-equivariant `stepdown_maxt`, `SeasonalAnomalyShift`, $O(n \log n)$ continuous-residualized mid-PIT `directional_te`, and the order-2 `arimoto_spherical_bridge`—verified to **0.0–14.0 unit-scale ULP** against R `arte` (`0.0 ULP` on PMF ARTE & scores, `0.1 ULP` on `stepdown_maxt`).
 - **Compositional Arimoto–Rényi TE & Analytical UQ (`v0.8.0`):** `hierarchical_arimoto_decomposition` (exact non-negative telescoping chain rule), `blackwell_garbling_ratio`, `coarse_grain_blocks` / `coarse_grain_spectrum`, `arimoto_pid` / `arimoto_pid_order2`, `arimoto_influence_uq` (exact second-order generalized Miller–Madow bias, first-order influence function with Newey–West HAC SE, and surrogate-free generalized Wilks weighted-$\chi^2$ boundary $p$-values), `phase_split_bct_te` (exact multi-step joint-likelihood BCT Bayes factors), `dirichlet_arimoto_posterior`, `confounder_sensitivity_bounds` ($\Gamma$-breakdown), and `sequential_evalue_te` (composite-null Universal-Inference phase-split e-processes & online rewiring detection).
 - **Incomplete, Asynchronous & Non-Overlapping Streams (`v0.9.0`):** `ipw_arimoto_te`, `rubin_mi_arimoto_te`, `manski_missingness_bounds`, `exact_mnar_breakdown_delta`, `overlap_shrinkage_arimoto_te`, `clock_window_arimoto_te`, and `bridge_nonoverlap_bounds`.
-- **Continuous-State & Continuous-Time Point-Process TE (`v0.10.0`):** `continuous_arimoto_te` (bin-free Gaussian-copula & heteroscedastic Arimoto TE plus nonparametric $k$-NN KSG-1 and Leonenko–Pronzato–Savani order-$q$ Rényi TE) and `point_process_te` / `simulate_hawkes_pair` (Spinney–Prokopenko–Lizier 2017 continuous-time Hawkes event-stream transfer entropy).
-- **Zero external runtime dependencies** in the core package (Julia standard libraries only).
+- **Continuous-State & Multivariate Point-Process TE (`v0.10.0`–`v0.11.0`):** `continuous_arimoto_te` (Gaussian-copula & stratum-specific heteroscedastic Arimoto–Rényi TE, Mesner–Shalizi tie-safe $k$-NN KSG-1 `:knn`, and continuous z-score LPS Jizba–Rényi `:knn_jks`) and `point_process_te` / `multivariate_point_process_te` / `simulate_hawkes_network` (Spinney–Prokopenko–Lizier 2017 conditional & $M$-node Hawkes event-stream TE).
+- **Zero-dependency core with opt-in extensions (`v0.11.0`):** `TablesExt` (table inputs/outputs), `GraphsExt` (`causal_flow_graph`), `MakieExt` (`plot_q_spectrum`, `plot_qh_heatmap`, `plot_causal_network`, `plot_mnar_breakdown`, `plot_point_process_intensity`), and `AssociationsExt`.
 
 ## Quick Start
 

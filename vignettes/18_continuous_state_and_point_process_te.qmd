@@ -17,7 +17,7 @@ julia:
 
 Discretizing continuous trajectories into quantile or hurdle bins works well for low-dimensional discrete surveillance counts, but two modern surveillance settings benefit directly from **bin-free** and **clock-continuous** estimators:
 
-1. **Continuous-state trajectories (`continuous_arimoto_te`):** Viral wastewater concentrations, environmental covariates, and clinical incidence rates can exhibit either smooth monotone dependence (captured cleanly by marginal-invariant **Gaussian-copula Arimoto–Rényi TE**, including regime-heteroscedastic order-$q$ weighting) or strongly **nonlinear / non-monotone** coupling (captured by nonparametric **$k$-nearest-neighbor** estimators: exact Frenzel–Pompe / Kraskov–Stögbauer–Grassberger **KSG-1** at $q = 1$ and **Leonenko–Pronzato–Savani** order-$q$ Rényi TE for general $q > 0$).
+1. **Continuous-state trajectories (`continuous_arimoto_te`):** Viral wastewater concentrations, environmental covariates, and clinical incidence rates can exhibit either smooth monotone dependence (captured cleanly by **Gaussian-copula Arimoto–Rényi TE** on the normal-score reference scale, including stratum-specific regime-heteroscedastic order-$q$ weighting that is continuous across $q = 1$) or strongly **nonlinear / non-monotone** coupling (captured by nonparametric **$k$-nearest-neighbor** estimators: exact Frenzel–Pompe / Kraskov–Stögbauer–Grassberger **KSG-1** via `method = :knn` at $q = 1$, and **Leonenko–Pronzato–Savani** 4-entropy differential **Jizba–Kleinert–Shefaat** Rényi TE via `method = :knn_jks` for general $q > 0$).
 2. **Raw continuous-time event streams (`point_process_te`):** Individual case notification timestamps, emergency department arrival times, or genomic cluster detections arrive as continuous-time point processes $(t^x_i), (t^y_j)$ rather than binned weekly counts. Following **Spinney, Prokopenko & Lizier (2017)**, `point_process_te` computes exact continuous-time transfer entropy rates directly on raw event timestamps via globally concave exponential-kernel Hawkes conditional-intensity maximum likelihood (`O(n_x + n_y)` Veen–Schoenberg EM), paired with boundary-corrected Wilks likelihood-ratio tests and circular event-shift surrogates.
 
 ```{julia}
@@ -81,9 +81,9 @@ for t in 1:(n_nl - 1)
 end
 
 nl_gcop  = continuous_arimoto_te(x_nl, y_nl; q = 1.0, method = :gaussian_copula, n_boot = 40, rng = MersenneTwister(10))
-nl_ksg   = continuous_arimoto_te(x_nl, y_nl; q = 1.0, method = :knn, k_nn = 5, n_boot = 30, n_surr = 39, rng = MersenneTwister(11))
-nl_lps05 = continuous_arimoto_te(x_nl, y_nl; q = 0.5, method = :knn, k_nn = 6, n_boot = 30, n_surr = 39, rng = MersenneTwister(12))
-nl_lps20 = continuous_arimoto_te(x_nl, y_nl; q = 2.0, method = :knn, k_nn = 6, n_boot = 30, n_surr = 39, rng = MersenneTwister(13))
+nl_ksg   = continuous_arimoto_te(x_nl, y_nl; q = 1.0, method = :knn, k_nn = 5, n_boot = 20, n_surr = 39, rng = MersenneTwister(11))
+nl_lps05 = continuous_arimoto_te(x_nl, y_nl; q = 0.5, method = :knn_jks, k_nn = 6, n_boot = 20, n_surr = 39, rng = MersenneTwister(12))
+nl_lps20 = continuous_arimoto_te(x_nl, y_nl; q = 2.0, method = :knn_jks, k_nn = 6, n_boot = 20, n_surr = 39, rng = MersenneTwister(13))
 nl_rev   = continuous_arimoto_te(y_nl, x_nl; q = 1.0, method = :knn, k_nn = 5, n_boot = 0,  n_surr = 39, rng = MersenneTwister(14))
 
 println("Quadratic coupling (Gaussian copula): ", nl_gcop)
@@ -156,6 +156,6 @@ fig
 
 ## Summary
 
-- **`continuous_arimoto_te(..., method = :gaussian_copula)`** delivers fast, marginal-invariant continuous-state TE with exact finite-sample digamma debiasing, partial-$F$ analytical $p$-values, block-bootstrap CIs, and optional regime-heteroscedastic order-$q$ sensitivity.
-- **`continuous_arimoto_te(..., method = :knn)`** captures arbitrary nonlinear and non-monotone continuous dependence via exact KSG-1 ($q = 1$) and Leonenko–Pronzato–Savani ($q \ne 1$) $k$-NN estimators with surrogate nulls.
-- **`point_process_te`** removes time discretization entirely on raw event streams, computing exact Spinney–Prokopenko–Lizier continuous-time transfer entropy rates via globally concave Hawkes MLE with boundary Wilks LRT and circular event-shift surrogates.
+- **`continuous_arimoto_te(..., method = :gaussian_copula)`** delivers fast Gaussian-copula Arimoto–Rényi TE (supporting univariate or multivariate confounders `z`) with finite-sample Gaussian digamma/gamma debiasing, partial-$F$ (`h == 1`) or Newey–West HAC Wald (`h > 1` or stratified) $p$-values, centered block-bootstrap CIs, and stratum-specific regime-heteroscedastic order-$q$ sensitivity that is continuous at $q = 1$.
+- **`continuous_arimoto_te(..., method = :knn)`** and **`method = :knn_jks`** capture arbitrary nonlinear and non-monotone continuous dependence via exact Mesner–Shalizi tie-safe KSG-1 ($q = 1$) and continuous z-score Leonenko–Pronzato–Savani differential Jizba–Rényi TE ($q \ne 1$), with Runge local-neighborhood conditional permutation or circular-shift surrogates and feasibility-checked block jackknife SE/CIs.
+- **`point_process_te`** and **`multivariate_point_process_te`** operate directly on raw continuous-time event timestamps (with optional conditioning event streams `tz`), computing parametric Spinney–Prokopenko–Lizier Hawkes likelihood-ratio TE rates via time-unit-invariant SQUAREM-accelerated EM with KKT convergence verification, exact tied-timestamp batching, pre-window history warm-up, independent profile-LRT $\beta$ selection, and full-grid-reoptimized surrogate $p$-values.

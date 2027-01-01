@@ -16,7 +16,7 @@ export ThresholdProfileResult, DirectionalTEResult
 export HierarchicalDecompositionResult, BlackwellGarblingResult, CoarseGrainScaleRow, ArimotoPIDResult
 export ArimotoInfluenceResult, PhaseSplitBCTResult, DirichletArimotoResult, ConfounderSensitivityResult, SequentialEValueResult
 export IPWArimotoResult, RubinMIArimotoResult, ManskiMissingnessResult, OverlapShrinkageResult, ClockWindowTEResult, BridgeNonOverlapResult
-export ContinuousTEResult, PointProcessTEResult
+export ContinuousTEResult, PointProcessTEResult, MultivariatePointProcessResult
 
 export encode, fit_edges, apply_edges
 export renyi_entropy, weighted_renyi_entropy, raw_renyi_te, raw_conditional_renyi_te
@@ -26,7 +26,9 @@ export arimoto_conditional_entropy, arimoto_te_from_pmf, raw_arimoto_te, weighte
 export hierarchical_arimoto_decomposition, blackwell_garbling_ratio, coarse_grain_blocks, coarse_grain_spectrum, arimoto_pid, arimoto_pid_order2
 export arimoto_influence_uq, phase_split_bct_te, dirichlet_arimoto_posterior, confounder_sensitivity_bounds, sequential_evalue_te
 export ipw_arimoto_te, rubin_mi_arimoto_te, manski_missingness_bounds, exact_mnar_breakdown_delta, overlap_shrinkage_arimoto_te, clock_window_arimoto_te, bridge_nonoverlap_bounds
-export continuous_arimoto_te, point_process_te, simulate_hawkes_pair
+export continuous_arimoto_te, point_process_te, multivariate_point_process_te, simulate_hawkes_pair, simulate_hawkes_network
+export causal_flow_graph
+export plot_q_spectrum, plot_qh_heatmap, plot_causal_network, plot_mnar_breakdown, plot_point_process_intensity
 export exceedance_te, threshold_profile, stepdown_maxt
 export mid_pit, hac_wald_stat, directional_te
 export score_spherical, score_brier_pmf, arimoto_spherical_bridge
@@ -62,5 +64,6 @@ include("forecasting.jl")
 include("nowcasting.jl")
 include("scoring.jl")
 include("benchmarks.jl")
+include("extensions_api.jl")
 
 end # module RenyiTransferEntropy

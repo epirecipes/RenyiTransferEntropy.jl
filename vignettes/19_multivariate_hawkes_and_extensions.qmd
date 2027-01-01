@@ -1,0 +1,129 @@
+---
+title: "19. Multivariate Hawkes Networks & Zero-Dependency Extensions (Tables, Graphs, Makie)"
+subtitle: "Conditional Continuous-Time Event Networks, Multivariate Confounder Pruning, and Opt-In Tables.jl, Graphs.jl & Makie Plotting Recipes"
+format:
+  html:
+    toc: true
+    code-fold: false
+    embed-resources: true
+    theme: cosmo
+    html-math-method: katex
+engine: julia
+julia:
+  exeflags: ["--project=@."]
+---
+
+## Overview
+
+`RenyiTransferEntropy.jl` keeps its core runtime strictly **zero-dependency** (Julia standard libraries only), while exposing opt-in **Julia 1.9+ weak-dependency package extensions** whenever you load `Tables.jl`, `Graphs.jl`, or `Makie` (`CairoMakie`, `GLMakie`, `WGLMakie`):
+
+1. **`TablesExt` (`using Tables`):** Call `renyi_te`, `conditional_renyi_te`, `arimoto_te`, `continuous_arimoto_te`, `pairwise_te_matrix`, and `screen_predictors` directly on any `Tables.jl`-compatible table (`DataFrame`, `NamedTuple` of vectors, `CSV.File`), and export `PairwiseTEResult`, `MultivariatePointProcessResult`, and `QHProfile` directly as edge/grid tables via `Tables.columntable(...)` or `DataFrame(...)`.
+2. **`GraphsExt` (`using Graphs`):** Convert pairwise discrete TE matrices or continuous-time `MultivariatePointProcessResult` networks directly into FDR-adjusted `Graphs.SimpleDiGraph` objects with node inflow, outflow, and hub rankings via `causal_flow_graph`.
+3. **`MakieExt` (`using CairoMakie` / `Makie`):** Generate publication-ready, colorblind-safe Okabe–Ito figures directly from result structs via `plot_q_spectrum`, `plot_qh_heatmap`, `plot_causal_network`, `plot_mnar_breakdown`, and `plot_point_process_intensity`.
+
+```{julia}
+using Random, Statistics, Printf
+using Tables, Graphs, CairoMakie
+using RenyiTransferEntropy
+```
+
+## 1. Conditional & Multivariate Continuous-Time Hawkes Networks
+
+Consider a 4-node continuous-time outbreak event network (`Hub`, `East`, `West`, `Clinic`) simulated via `simulate_hawkes_network`, where `Hub` triggers downstream cascades in both `East` and `West`, and `East` feeds into `Clinic`, while `East` and `West` have **no direct coupling**. Unconditional pairwise point-process TE sees a spurious `East <-> West` link induced by their shared `Hub` driver, whereas `multivariate_point_process_te(..., conditional = true)` conditions each directed edge `i -> j` on all remaining streams and recovers the exact true network skeleton.
+
+```{julia}
+rng = MersenneTwister(2029)
+names4 = ["Hub", "East", "West", "Clinic"]
+μ4 = [0.40, 0.22, 0.22, 0.20]
+# A[target, source]: Hub -> East (0.55), Hub -> West (0.55), East -> Clinic (0.55)
+A4 = [0.15 0.00 0.00 0.00;
+      0.55 0.15 0.00 0.00;
+      0.55 0.00 0.15 0.00;
+      0.00 0.55 0.00 0.15]
+
+streams = simulate_hawkes_network(600.0, μ4, A4; β = 1.0, burnin = 25.0, rng = rng)
+for (nm, ev) in zip(names4, streams)
+    @printf("  %-7s: %d events (rate = %.3f / unit time)\n", nm, length(ev), length(ev) / 600.0)
+end
+
+mv_cond = multivariate_point_process_te(streams; names = names4, conditional = true,
+                                        t_start = 0.0, t_end = 600.0, betas = [1.0], n_surr = 0)
+println("\nConditional Multivariate Hawkes Network: ", mv_cond)
+```
+
+## 2. TablesExt & GraphsExt: Tabular Export and Directed `SimpleDiGraph` Hubs
+
+Loading `Tables` and `Graphs` unlocks zero-boilerplate tabular inspection and directed graph extraction:
+
+```{julia}
+# (A) Export the MultivariatePointProcessResult directly via Tables.jl
+edge_tbl = Tables.columntable(mv_cond)
+println("Significant conditional Hawkes edges (p_LRT < 0.01):")
+for i in eachindex(edge_tbl.source)
+    if edge_tbl.pvalue_lrt[i] < 0.01
+        @printf("  %-6s -> %-6s | rate = %.4f bits/t | α̂ = %.3f | p_LRT = %.2e\n",
+                edge_tbl.source[i], edge_tbl.target[i], edge_tbl.te_rate[i],
+                edge_tbl.branching[i], edge_tbl.pvalue_lrt[i])
+    end
+end
+
+# (B) Build a BH-FDR directed SimpleDiGraph with causal_flow_graph (GraphsExt)
+g_net = causal_flow_graph(mv_cond; alpha = 0.01, adjust = :bh)
+@printf("\nRecovered SimpleDiGraph: %d vertices, %d directed edges\n", nv(g_net.graph), ne(g_net.graph))
+for idx in g_net.hub_order
+    @printf("  %-7s | out = %.4f | in = %.4f | net = %+.4f\n",
+            g_net.names[idx], g_net.out_strength[idx], g_net.in_strength[idx], g_net.net_strength[idx])
+end
+
+# (C) Pass any Tables.jl table directly into continuous_arimoto_te with multivariate zcols
+rng_t = MersenneTwister(2030)
+n_t = 900
+z1 = randn(rng_t, n_t); z2 = randn(rng_t, n_t)
+tbl = (
+    DriverA = z1,
+    DriverB = z2,
+    Source  = [0.7 * z1[t] - 0.6 * z2[t] + 0.3 * randn(rng_t) for t in 1:n_t],
+    Target  = vcat([0.0], [0.5 * z1[t] - 0.5 * z2[t] + 0.4 * randn(rng_t) for t in 1:(n_t - 1)]),
+)
+r_tbl_uncond = continuous_arimoto_te(tbl, :Source, :Target; n_boot = 0)
+r_tbl_cond   = continuous_arimoto_te(tbl, :Source, :Target; zcols = [:DriverA, :DriverB], n_boot = 0)
+println("\nTablesExt unconditional Source -> Target: ", r_tbl_uncond)
+println("TablesExt conditioned on [DriverA, DriverB]: ", r_tbl_cond)
+```
+
+## 3. MakieExt: One-Line Publication Figures from Result Structs
+
+Loading `CairoMakie` activates `MakieExt`, providing direct plotting recipes for directed causal networks, continuous-time Hawkes conditional intensities, $(q, h)$ surfaces, and Manski–Arimoto MNAR envelopes:
+
+```{julia}
+# (A) Directed causal flow network directly from MultivariatePointProcessResult
+fig_net = plot_causal_network(mv_cond; alpha = 0.01, adjust = :bh,
+                              title = "Conditional 4-Node Hawkes Causal Network (BH-FDR ≤ 0.01)")
+fig_net
+```
+
+```{julia}
+# (B) Continuous-time Hawkes conditional intensity & raw event rasters (Hub -> East)
+pp_he = point_process_te(streams[1], streams[2]; t_start = 0.0, t_end = 120.0, betas = [1.0], n_surr = 0)
+fig_int = plot_point_process_intensity(streams[1], streams[2], pp_he; t_start = 0.0, t_end = 120.0,
+                                       title = "Hub → East Conditional Intensity λ(t) & Event Rasters")
+fig_int
+```
+
+```{julia}
+# (C) Manski–Arimoto MNAR breakdown curve directly from ManskiMissingnessResult
+sim_ts = simulate_two_patch_epidemic(; ndays = 260, lag = 5, coupling = 0.25, seed = 2031)
+x_miss = Vector{Union{Missing, Float64}}(sim_ts.patchA)
+y_miss = Vector{Union{Missing, Float64}}(sim_ts.patchB)
+for t in 1:260
+    mod(t, 17) == 0 && (x_miss[t] = missing)
+end
+mnar_res = manski_missingness_bounds(x_miss, y_miss; q = 2.0, h = 5, encoder = QuantileBins(3))
+fig_mnar = plot_mnar_breakdown(mnar_res)
+fig_mnar
+```
+
+## Summary
+
+- **`multivariate_point_process_te`** and **`simulate_hawkes_network`** extend continuous-time Hawkes transfer entropy to arbitrary $M$-node event networks with conditional confounder pruning.
+- **`TablesExt`**, **`GraphsExt`**, and **`MakieExt`** activate automatically when `Tables`, `Graphs`, or `Makie` are loaded, giving one-line tabular workflows, `SimpleDiGraph` network extraction, and publication-grade Okabe–Ito visual diagnostics with zero core dependency overhead.
