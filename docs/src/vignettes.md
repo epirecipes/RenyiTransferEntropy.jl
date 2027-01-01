@@ -155,6 +155,14 @@ Exact non-negative hierarchical telescoping, Blackwell garbling contraction, dis
 
 **Capabilities:** `hierarchical_arimoto_decomposition`, `blackwell_garbling_ratio`, `coarse_grain_blocks`, `coarse_grain_spectrum`, `arimoto_pid`, `arimoto_pid_order2`, `arimoto_influence_uq`, `phase_split_bct_te`, `dirichlet_arimoto_posterior`, `confounder_sensitivity_bounds`, `sequential_evalue_te`
 
+## 17. Incomplete, Asynchronous & Non-Overlapping Surveillance Streams
+
+Stratum-1/π_c IPW & doubly robust RRZ AIPW under MAR dropout, per-stratum EB-shrunk joint Multiple Imputation + Rubin's rules, exact universal MNAR credal-ball breakdown δ*, short-overlap long-history shrinkage, irregular trailing-window alignment, and zero-overlap bridge bounds.
+
+[**Open rendered vignette →**](vignettes/17_incomplete_and_nonoverlapping_streams.html) · *Builds on: 1, 13, 15, 16*
+
+**Capabilities:** `ipw_arimoto_te`, `rubin_mi_arimoto_te`, `manski_missingness_bounds`, `exact_mnar_breakdown_delta`, `overlap_shrinkage_arimoto_te`, `clock_window_arimoto_te`, `bridge_nonoverlap_bounds`
+
 
 ## Scope & Feature Maturity
 
@@ -168,6 +176,7 @@ Exact non-negative hierarchical telescoping, Blackwell garbling contraction, dis
 | Exact Bayesian Context Trees (`fit_bct`, `bct_log_marginal_likelihood`, `bct_te_uncertainty`, `BCTModel`, `BCTTEResult`) | 14 | Pure-stdlib exact KT/CTW variable-memory context trees matching CRAN `BCT 1.3` to ≤11 ULP, plus Coupled Single-Tree BCT TE with exact surrogate-free `log_bf10`/`pip` and spike-and-slab posterior intervals |
 | Arimoto–Rényi TE, Threshold Profiles, Directional Sign & Spherical Bridge (`arimoto_te`, `weighted_arimoto_te`, `exceedance_te`, `threshold_profile`, `directional_te`, `stepdown_maxt`, `SeasonalAnomalyShift`, `score_spherical`, `score_brier_pmf`, `arimoto_spherical_bridge`) | 7, 15 | Pure-stdlib Arimoto conditional Rényi TE (strictly ≥ 0 and 0 iff conditionally independent ∀ $q > 0$), exceedance ladders with family-wise step-down max-T, signed mid-PIT HAC Wald companion, and order-2 spherical Bayes-risk bridge; verified to 0.0–14.0 ULP vs. R `arte` |
 | Compositional Arimoto–Rényi TE & Analytical UQ (`hierarchical_arimoto_decomposition`, `blackwell_garbling_ratio`, `coarse_grain_blocks`, `coarse_grain_spectrum`, `arimoto_pid`, `arimoto_influence_uq`, `phase_split_bct_te`, `dirichlet_arimoto_posterior`, `confounder_sensitivity_bounds`, `sequential_evalue_te`) | 16 | Pure-stdlib exact non-negative telescoping layer peeling, Blackwell garbling contraction, disjoint coarse-graining spectra, order-$q$ PID, exact second-order generalized Miller–Madow bias & influence-function HAC SE, surrogate-free generalized Wilks boundary $p$-values, phase-split exact multi-step BCT, hierarchical Dirichlet–Arimoto posteriors, $\Gamma$-confounder bounds, and anytime-valid sequential e-processes |
+| Incomplete, Asynchronous & Non-Overlapping Streams (`ipw_arimoto_te`, `rubin_mi_arimoto_te`, `manski_missingness_bounds`, `exact_mnar_breakdown_delta`, `overlap_shrinkage_arimoto_te`, `clock_window_arimoto_te`, `bridge_nonoverlap_bounds`) | 17 | Pure-stdlib MAR stratum-$1/\pi_c$ IPW & doubly robust RRZ AIPW with calibrated HAC CIs, per-stratum Type-II MLE EB-shrunk joint MI + Rubin's rules, exact universal MNAR credal-ball breakdown $\delta^*$ & Frank–Wolfe bounds, JSD-guarded short-overlap prior centering, irregular clock-window alignment, and zero-overlap bridge SDPI & Fréchet–Hoeffding bounds |
 | Optional `Associations.jl` Extension (`associations_renyi_te`) | 5 | Zero-cost weak-dependency extension (`ext/AssociationsExt.jl`) bridging gap-preserving continuous $k$-NN and binning CMI estimators |
 
 ## Which Estimator or Conditioning Strategy Should I Use?

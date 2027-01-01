@@ -15,6 +15,7 @@ export BCTNode, BCTModel, BCTTEResult
 export ThresholdProfileResult, DirectionalTEResult
 export HierarchicalDecompositionResult, BlackwellGarblingResult, CoarseGrainScaleRow, ArimotoPIDResult
 export ArimotoInfluenceResult, PhaseSplitBCTResult, DirichletArimotoResult, ConfounderSensitivityResult, SequentialEValueResult
+export IPWArimotoResult, RubinMIArimotoResult, ManskiMissingnessResult, OverlapShrinkageResult, ClockWindowTEResult, BridgeNonOverlapResult
 
 export encode, fit_edges, apply_edges
 export renyi_entropy, weighted_renyi_entropy, raw_renyi_te, raw_conditional_renyi_te
@@ -23,6 +24,7 @@ export renyi_te, conditional_renyi_te, dewaved_renyi_te, gcopula_conditional_te,
 export arimoto_conditional_entropy, arimoto_te_from_pmf, raw_arimoto_te, weighted_arimoto_te, arimoto_te
 export hierarchical_arimoto_decomposition, blackwell_garbling_ratio, coarse_grain_blocks, coarse_grain_spectrum, arimoto_pid, arimoto_pid_order2
 export arimoto_influence_uq, phase_split_bct_te, dirichlet_arimoto_posterior, confounder_sensitivity_bounds, sequential_evalue_te
+export ipw_arimoto_te, rubin_mi_arimoto_te, manski_missingness_bounds, exact_mnar_breakdown_delta, overlap_shrinkage_arimoto_te, clock_window_arimoto_te, bridge_nonoverlap_bounds
 export exceedance_te, threshold_profile, stepdown_maxt
 export mid_pit, hac_wald_stat, directional_te
 export score_spherical, score_brier_pmf, arimoto_spherical_bridge
@@ -51,6 +53,7 @@ include("bct.jl")
 include("arimoto.jl")
 include("composition.jl")
 include("arimoto_uq.jl")
+include("incomplete.jl")
 include("scanning.jl")
 include("forecasting.jl")
 include("nowcasting.jl")

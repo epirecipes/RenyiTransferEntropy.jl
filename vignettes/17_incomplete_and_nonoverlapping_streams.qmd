@@ -1,0 +1,213 @@
+---
+title: "17. Incomplete, Asynchronous & Non-Overlapping Surveillance Streams"
+subtitle: "IPW & Doubly Robust AIPW under MAR Gaps, Per-Stratum EB-Shrunk Joint Multiple Imputation, Exact MNAR Credal-Ball Breakdown δ*, Short-Overlap Shrinkage, Trailing-Window Alignment & Zero-Overlap Bridges"
+---
+
+Real-world infectious disease surveillance streams are rarely complete or synchronized: clinic reporting drops during surges or holidays (**Missing at Random, MAR**), silent reporting failures obscure epidemic peaks (**Missing Not at Random, MNAR**), newer modalities such as wastewater sample on irregular 2–5 day cadences or overlap only briefly with long case histories, and legacy sentinel networks may share no concurrent reporting window at all.
+
+This vignette demonstrates the six incomplete-data primitives added in `RenyiTransferEntropy.jl v0.9.0`, showing why common shortcuts (pre-lag row deletion, LOCF/linear interpolation, and univariate multiple imputation) fail and how each regime is handled rigorously:
+
+1. **Stratum-$1/\pi_c$ IPW & Doubly Robust RRZ AIPW** (`ipw_arimoto_te`) under surge-dependent MAR dropout;
+2. **Per-stratum Empirical-Bayes shrunk joint Multiple Imputation + Rubin's rules** (`rubin_mi_arimoto_te`) avoiding both uncongenial univariate attenuation and sparse-table overshoot;
+3. **Sharp nonparametric MNAR credal-ball bounds & universal breakdown fraction $\delta^*$** (`manski_missingness_bounds`, `exact_mnar_breakdown_delta`);
+4. **Short-overlap semi-supervised empirical-Bayes prior centering** (`overlap_shrinkage_arimoto_te`) with an automatic Jensen–Shannon stationarity guard;
+5. **Asynchronous / irregular timestamp trailing-window TE** (`clock_window_arimoto_te`) without destructive interpolation;
+6. **Zero-overlap bridge mediation, DPI/SDPI ceilings & non-Markov Fréchet–Hoeffding bounds** (`bridge_nonoverlap_bounds`).
+
+```{julia}
+using Random, Statistics, Printf
+using CairoMakie, Colors
+using RenyiTransferEntropy
+
+const OI = (
+    blue      = colorant"#0072B2",
+    vermilion = colorant"#D55E00",
+    teal      = colorant"#009E73",
+    orange    = colorant"#E69F00",
+    purple    = colorant"#CC79A7",
+    black     = colorant"#222222",
+)
+
+set_theme!(Theme(
+    fontsize = 11.5,
+    Axis = (topspinevisible = false, rightspinevisible = false,
+            xgridcolor = (:gray, 0.16), ygridcolor = (:gray, 0.16)),
+    Legend = (framevisible = false, labelsize = 9.5),
+))
+```
+
+## 1. MAR Surge-Dependent Dropout: IPW, Doubly Robust AIPW & EB-Shrunk Joint MI
+
+Consider a 3-state discrete epidemic system (`1` = baseline, `2` = moderate, `3` = surge) where source-to-target coupling intensifies during surges, while reporting completeness drops sharply during peak burden ($\pi = (0.92, 0.70, 0.25)$). Unweighted complete-case transfer entropy under-samples surges and loses roughly half the true signal, while **univariate** multiple imputation (imputing $X_t$ independently of $(Y_t, Y_{t+1})$) injects conditional-independence noise and destroys transfer entropy just like LOCF.
+
+`ipw_arimoto_te` reweights observed tuples by $1/\hat{\pi}_t$ with exact stratum-$1/\pi_c$ generalized Miller–Madow debiasing and Robins–Rotnitzky–Zhao (RRZ) AIPW confidence intervals, while `rubin_mi_arimoto_te(..., mode = :joint_eb)` selects per-stratum Dirichlet–multinomial shrinkage $\hat{\alpha}_c$ toward $\hat{p}_{\text{red}}(\cdot \mid c)$ before pooling across $M$ imputations via Rubin's rules:
+
+```{julia}
+function simulate_surge_chain(n::Int, rng::AbstractRNG)
+    P_cond = Array{Float64, 3}(undef, 3, 3, 3)
+    for yp in 1:3, xp in 1:3
+        base_p, coup = yp == 1 ? ([0.65, 0.25, 0.10], 0.05) :
+                       (yp == 2 ? ([0.25, 0.50, 0.25], 0.25) : ([0.10, 0.25, 0.65], 0.60))
+        v = (1.0 - coup) .* base_p .+ coup .* [xp == k ? 1.0 : 0.0 for k in 1:3]
+        P_cond[yp, xp, :] .= v ./ sum(v)
+    end
+    x = rand(rng, 1:3, n)
+    y = Vector{Int}(undef, n); y[1] = 1
+    for t in 1:(n - 1)
+        u = rand(rng); acc = 0.0; yf = 3
+        for k in 1:3
+            acc += P_cond[y[t], x[t], k]
+            if u <= acc; yf = k; break; end
+        end
+        y[t + 1] = yf
+    end
+    return x, y
+end
+
+rng = MersenneTwister(2026)
+x_full, y_full = simulate_surge_chain(1500, rng)
+ref = arimoto_influence_uq(x_full, y_full; q = 2.0, h = 1, encoder = PreEncoded())
+
+# Induce ~32% surge-dependent MAR dropout in X
+pi_by_y = [0.92, 0.70, 0.25]
+x_mar = Union{Missing, Int}[rand(rng) <= pi_by_y[y_full[t]] ? x_full[t] : missing for t in 1:1500]
+
+# Anti-pattern: pre-lag row deletion (compresses time axis!)
+keep = [!ismissing(x_mar[t]) for t in 1:1500]
+r_drop = arimoto_influence_uq(Int.(x_mar[keep]), y_full[keep]; q = 2.0, h = 1, encoder = PreEncoded())
+
+# Principled MAR remedies
+r_ipw  = ipw_arimoto_te(x_mar, y_full; q = 2.0, h = 1, encoder = PreEncoded())
+r_mi_u = rubin_mi_arimoto_te(x_mar, y_full; q = 2.0, h = 1, encoder = PreEncoded(),
+                             mode = :univariate, M = 15, rng = MersenneTwister(10))
+r_mi_j = rubin_mi_arimoto_te(x_mar, y_full; q = 2.0, h = 1, encoder = PreEncoded(),
+                             mode = :joint_eb, M = 20, rng = MersenneTwister(11))
+
+println("Oracle (full data):   ", round(ref.te_debiased; digits = 4), " bits")
+println("Pre-lag drop:         ", round(r_drop.te_debiased; digits = 4), " bits")
+println("Univariate MI:        ", round(r_mi_u.te_mi; digits = 4), " bits  (uncongenial attenuation)")
+println("Complete-case (deb):  ", round(r_ipw.te_cc_debiased; digits = 4), " bits")
+println(r_ipw)
+println(r_mi_j)
+```
+
+## 2. Sharp Nonparametric MNAR Bounds & Exact Universal Breakdown $\delta^*$
+
+When missingness may be **Missing Not at Random (MNAR)**—for example, silent reporting failures concentrated during unobserved outbreaks—propensity models cannot guarantee point identification. Under arbitrary contamination $P_\delta = (1 - \delta)P_{\text{obs}} + \delta Q$, `manski_missingness_bounds` traces sharp nonparametric bounds $[T^A_{q,\min}(\delta), T^A_{q,\max}(\delta)]$ using Frank–Wolfe optimization driven by the exact Arimoto influence gradient $\nabla_Q T^A_q = \delta \psi_q$, and computes the exact order-independent universal breakdown fraction $\delta^*$ below which **no adversarial missingness mechanism** can erase the link:
+
+```{julia}
+dgrid = collect(range(0.0, 0.45; length = 19))
+mb_strong = manski_missingness_bounds(x_full, y_full; q = 2.0, h = 1,
+                                      encoder = PreEncoded(), delta_grid = dgrid)
+
+# Weakly coupled comparison chain
+x_weak = rand(MersenneTwister(7), 1:3, 1500)
+y_weak = Vector{Int}(undef, 1500); y_weak[1] = 1
+rng_w = MersenneTwister(8)
+for t in 1:1499
+    y_weak[t + 1] = rand(rng_w) < 0.22 ? x_weak[t] : rand(rng_w, 1:3)
+end
+mb_weak = manski_missingness_bounds(x_weak, y_weak; q = 2.0, h = 1,
+                                    encoder = PreEncoded(), delta_grid = dgrid)
+
+println("Strong link: ", mb_strong)
+println("Weak link:   ", mb_weak)
+```
+
+## 3. Short Overlap, Asynchronous Cadences & Zero-Overlap Bridges
+
+Finally, we demonstrate the three partial- and non-overlapping stream utilities:
+
+1. **`overlap_shrinkage_arimoto_te`:** Target $Y$ spans $1{,}500$ steps while source $X$ is observed only for the final $200$ steps. The likelihood stays strictly on the overlap window while long-history empirical-Bayes prior centering stabilizes sparse cells with automatic Jensen–Shannon stationarity attenuation.
+2. **`clock_window_arimoto_te`:** An irregularly sampled 2–5 day source stream (e.g., wastewater) predicts a weekly case stream without interpolating either series onto a synthetic grid.
+3. **`bridge_nonoverlap_bounds`:** Source $X$ and target $Y$ are observed in **completely disjoint epochs** (0% direct overlap), linked only through a shared bridge stream $Z$.
+
+```{julia}
+# (A) Short overlap: X observed only in last 200 of 1,500 steps
+x_short = Union{Missing, Int}[t <= 1300 ? missing : x_full[t] for t in 1:1500]
+ov = overlap_shrinkage_arimoto_te(x_short, y_full; q = 2.0, h = 1, encoder = PreEncoded(),
+                                  alpha = 3.0, n_draws = 300, rng = MersenneTwister(21))
+println(ov)
+
+# (B) Asynchronous irregular 2–5 day source -> weekly target
+rng_a = MersenneTwister(31)
+n_days = 1800
+xd = zeros(n_days); yd = zeros(n_days)
+for d in 2:n_days
+    xd[d] = 0.85 * xd[d - 1] + 0.55 * randn(rng_a)
+    yd[d] = 0.70 * yd[d - 1] + (d > 7 ? 0.55 * xd[d - 7] : 0.0) + 0.45 * randn(rng_a)
+end
+ty = Float64.(7:7:n_days); y_wk = [yd[Int(t)] for t in ty]
+tx = Float64[1.0]
+while tx[end] < n_days - 5; push!(tx, tx[end] + rand(rng_a, [2.0, 3.0, 4.0, 5.0])); end
+x_irr = [xd[Int(t)] for t in tx]
+
+cw_fwd = clock_window_arimoto_te(tx, x_irr, ty, y_wk; horizon = 7.0, window_x = 7.0, agg = :mean, q = 2.0)
+cw_rev = clock_window_arimoto_te(ty, y_wk, tx, x_irr; horizon = 7.0, window_x = 7.0, tol_h = 3.0, agg = :mean, q = 2.0)
+println("Async forward: ", cw_fwd)
+println("Async reverse: ", cw_rev)
+
+# (C) Zero direct overlap via bridge Z (disjoint halves of a 2,000-step cascade X -> Z -> Y)
+rng_b = MersenneTwister(41)
+xs = rand(rng_b, 1:3, 2000)
+zs = [t == 1 ? rand(rng_b, 1:3) : (rand(rng_b) < 0.72 ? xs[t - 1] : rand(rng_b, 1:3)) for t in 1:2000]
+ys = [t == 1 ? rand(rng_b, 1:3) : (rand(rng_b) < 0.72 ? zs[t - 1] : rand(rng_b, 1:3)) for t in 1:2000]
+br = bridge_nonoverlap_bounds(xs[1:1000], zs[1:1000], zs[1001:2000], ys[1001:2000];
+                              q = 2.0, h1 = 1, h2 = 1, encoder = PreEncoded())
+println(br)
+```
+
+## 4. Visual Synthesis Across All Four Incompleteness Regimes
+
+```{julia}
+fig = Figure(size = (1060, 620))
+
+# Panel A: MAR surge-dropout comparison
+axA = Axis(fig[1, 1]; title = "A. MAR Surge Dropout (~32% Missing)",
+           xticks = (1:6, ["Oracle", "Pre-lag\ndrop", "Univar.\nMI", "Complete\ncase", "IPW\n(1/π_c)", "EB Joint\nMI"]),
+           ylabel = "Order-2 Arimoto TE (bits)", xticklabelsize = 9.0)
+vals_A = [ref.te_debiased, r_drop.te_debiased, r_mi_u.te_mi, r_ipw.te_cc_debiased, r_ipw.te_ipw_debiased, r_mi_j.te_mi]
+cols_A = [OI.black, OI.vermilion, OI.vermilion, OI.orange, OI.blue, OI.teal]
+barplot!(axA, 1:6, vals_A; color = cols_A, width = 0.62)
+hlines!(axA, [ref.te_debiased]; color = OI.black, linestyle = :dash, linewidth = 1.2)
+ylims!(axA, 0.0, maximum(vals_A) * 1.22)
+
+# Panel B: Sharp MNAR credal-ball lower bounds & exact δ*
+axB = Axis(fig[1, 2]; title = "B. Sharp MNAR Lower Bounds & Breakdown δ*",
+           xlabel = "Adversarial Missing Fraction δ", ylabel = "Worst-Case Lower Bound Tᴬ₂,min(δ) (bits)")
+lines!(axB, mb_strong.delta_grid, mb_strong.lower_bounds; color = OI.blue, linewidth = 2.4,
+       label = @sprintf("Strong link (δ* = %.0f%%)", 100 * mb_strong.delta_star))
+lines!(axB, mb_weak.delta_grid, mb_weak.lower_bounds; color = OI.vermilion, linewidth = 2.4, linestyle = :dash,
+       label = @sprintf("Weak link (δ* = %.0f%%)", 100 * mb_weak.delta_star))
+axislegend(axB; position = :rt)
+
+# Panel C: Asynchronous irregular-cadence trailing-window TE
+axC = Axis(fig[2, 1]; title = "C. Asynchronous 2–5d Source → Weekly Target",
+           xticks = (1:2, ["Forward X→Y\n(clock window)", "Reverse Y→X\n(null check)"]),
+           ylabel = "Order-2 Arimoto TE (bits)")
+barplot!(axC, 1:2, [cw_fwd.te_debiased, cw_rev.te_debiased]; color = [OI.blue, OI.vermilion], width = 0.45)
+errorbars!(axC, 1:2, [cw_fwd.te_debiased, cw_rev.te_debiased], 1.96 .* [cw_fwd.se_hac, cw_rev.se_hac];
+           color = OI.black, whiskerwidth = 8)
+ylims!(axC, 0.0, max(cw_fwd.ci_hac[2], 0.35) * 1.15)
+
+# Panel D: Zero direct overlap via bridge Z
+axD = Axis(fig[2, 2]; title = "D. Zero Direct Overlap via Bridge Z",
+           xticks = (1:3, ["Markov\nMediated", "Markov DPI\nCeiling", "Non-Markov\nFréchet UB"]),
+           ylabel = "Order-2 MI / Bound (bits)")
+barplot!(axD, 1:3, [br.markov_mediated_mi, br.markov_dpi_ceiling, br.nonmarkov_frechet_upper];
+         color = [OI.teal, OI.blue, OI.orange], width = 0.52)
+ylims!(axD, 0.0, br.nonmarkov_frechet_upper * 1.15)
+
+fig
+```
+
+## Summary Decision Guide
+
+| Surveillance Incompleteness Regime | Recommended `RenyiTransferEntropy.jl` Primitive |
+|---|---|
+| Isolated MCAR gaps (< 10%) | Index-preserving `missing`/`NaN` masking + `arimoto_influence_uq` + `ConditionalShuffle()` |
+| Surge- or holiday-dependent MAR gaps | `ipw_arimoto_te` (stratum-$1/\pi_c$ IPW & RRZ AIPW) or `rubin_mi_arimoto_te(..., mode = :joint_eb)` |
+| Silent peak outages / MNAR blackouts | `manski_missingness_bounds` and exact universal breakdown `exact_mnar_breakdown_delta` |
+| Short overlap against a long target history | `overlap_shrinkage_arimoto_te` (overlap-matched likelihood + JSD-guarded long-history prior) |
+| Irregular / asynchronous timestamps | `clock_window_arimoto_te` (trailing clock-time windows, zero interpolation) |
+| Zero direct overlap with a shared bridge $Z$ | `bridge_nonoverlap_bounds` (Markov-mediated indirect flow, DPI ceiling & Fréchet bounds) |

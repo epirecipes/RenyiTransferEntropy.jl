@@ -384,4 +384,5 @@ using RenyiTransferEntropy
     include("test_r_reference_parity.jl")
     include("test_arimoto.jl")
     include("test_composition_and_uq.jl")
+    include("test_incomplete.jl")
 end
