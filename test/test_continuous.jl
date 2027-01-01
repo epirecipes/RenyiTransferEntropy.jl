@@ -101,12 +101,12 @@
         @test isapprox(RenyiTransferEntropy._weighted_arimoto_sd_contrast(Lr_test, Lf_test, w_test, -0.5, 1.0 / log(2.0)), t2_oracle; atol = 1e-12)
 
         # h > 1 HAC Wald calibration under persistent independent AR(1) null (φ = 0.85, h = 5)
-        n_rep = 80
+        n_rep = 100
         rejects = 0
         for rep in 1:n_rep
             r_sim = MersenneTwister(5000 + rep)
-            xa = zeros(300); ya = zeros(300)
-            for t in 2:300
+            xa = zeros(500); ya = zeros(500)
+            for t in 2:500
                 xa[t] = 0.85 * xa[t - 1] + randn(r_sim)
                 ya[t] = 0.85 * ya[t - 1] + randn(r_sim)
             end
