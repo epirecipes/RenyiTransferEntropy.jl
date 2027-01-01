@@ -385,4 +385,5 @@ using RenyiTransferEntropy
     include("test_arimoto.jl")
     include("test_composition_and_uq.jl")
     include("test_incomplete.jl")
+    include("test_continuous.jl")
 end

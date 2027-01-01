@@ -192,6 +192,14 @@ const VIGNETTE_PARTS = [
                 "`ipw_arimoto_te`, `rubin_mi_arimoto_te`, `manski_missingness_bounds`, `exact_mnar_breakdown_delta`, `overlap_shrinkage_arimoto_te`, `clock_window_arimoto_te`, `bridge_nonoverlap_bounds`",
                 "1, 13, 15, 16",
             ),
+            VignetteEntry(
+                18,
+                "18_continuous_state_and_point_process_te",
+                "Continuous-State Arimoto–Rényi TE & Continuous-Time Point-Process TE",
+                "Bin-free Gaussian-copula & regime-heteroscedastic continuous-state Arimoto–Rényi TE, nonparametric k-NN KSG (q=1) and Leonenko–Pronzato–Savani (q!=1) nonlinear Rényi TE, and Spinney–Prokopenko–Lizier continuous-time Hawkes event-stream TE.",
+                "`continuous_arimoto_te`, `ContinuousTEResult`, `point_process_te`, `PointProcessTEResult`, `simulate_hawkes_pair`",
+                "1, 3, 15, 16, 17",
+            ),
         ],
     ),
 ]
@@ -210,6 +218,7 @@ const MATURITY_TABLE = """
 | Arimoto–Rényi TE, Threshold Profiles, Directional Sign & Spherical Bridge (`arimoto_te`, `weighted_arimoto_te`, `exceedance_te`, `threshold_profile`, `directional_te`, `stepdown_maxt`, `SeasonalAnomalyShift`, `score_spherical`, `score_brier_pmf`, `arimoto_spherical_bridge`) | 7, 15 | Pure-stdlib Arimoto conditional Rényi TE (strictly ≥ 0 and 0 iff conditionally independent ∀ \$q > 0\$), exceedance ladders with family-wise step-down max-T, signed mid-PIT HAC Wald companion, and order-2 spherical Bayes-risk bridge; verified to 0.0–14.0 ULP vs. R `arte` |
 | Compositional Arimoto–Rényi TE & Analytical UQ (`hierarchical_arimoto_decomposition`, `blackwell_garbling_ratio`, `coarse_grain_blocks`, `coarse_grain_spectrum`, `arimoto_pid`, `arimoto_influence_uq`, `phase_split_bct_te`, `dirichlet_arimoto_posterior`, `confounder_sensitivity_bounds`, `sequential_evalue_te`) | 16 | Pure-stdlib exact non-negative telescoping layer peeling, Blackwell garbling contraction, disjoint coarse-graining spectra, order-\$q\$ PID, exact second-order generalized Miller–Madow bias & influence-function HAC SE, surrogate-free generalized Wilks boundary \$p\$-values, phase-split exact multi-step BCT, hierarchical Dirichlet–Arimoto posteriors, \$\\Gamma\$-confounder bounds, and anytime-valid sequential e-processes |
 | Incomplete, Asynchronous & Non-Overlapping Streams (`ipw_arimoto_te`, `rubin_mi_arimoto_te`, `manski_missingness_bounds`, `exact_mnar_breakdown_delta`, `overlap_shrinkage_arimoto_te`, `clock_window_arimoto_te`, `bridge_nonoverlap_bounds`) | 17 | Pure-stdlib MAR stratum-\$1/\\pi_c\$ IPW & doubly robust RRZ AIPW with calibrated HAC CIs, per-stratum Type-II MLE EB-shrunk joint MI + Rubin's rules, exact universal MNAR credal-ball breakdown \$\\delta^*\$ & Frank–Wolfe bounds, JSD-guarded short-overlap prior centering, irregular clock-window alignment, and zero-overlap bridge SDPI & Fréchet–Hoeffding bounds |
+| Continuous-State & Continuous-Time Point-Process TE (`continuous_arimoto_te`, `point_process_te`, `simulate_hawkes_pair`) | 18 | Pure-stdlib bin-free Gaussian-copula & heteroscedastic Arimoto TE, nonparametric \$k\$-NN KSG (\$q=1\$) & Leonenko–Pronzato–Savani (\$q\\ne 1\$) Rényi TE with circular block-bootstrap CIs, and Spinney–Prokopenko–Lizier (2017) continuous-time Hawkes event-stream TE via globally concave `O(n)` Veen–Schoenberg EM |
 | Optional `Associations.jl` Extension (`associations_renyi_te`) | 5 | Zero-cost weak-dependency extension (`ext/AssociationsExt.jl`) bridging gap-preserving continuous \$k\$-NN and binning CMI estimators |
 
 ## Which Estimator or Conditioning Strategy Should I Use?

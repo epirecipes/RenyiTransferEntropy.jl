@@ -1,0 +1,161 @@
+---
+title: "18. Continuous-State Arimoto–Rényi TE & Continuous-Time Point-Process TE"
+subtitle: "Bin-Free Gaussian-Copula & Heteroscedastic Arimoto TE, Nonparametric k-NN KSG & Leonenko–Pronzato–Savani Order-q Estimators, and Spinney–Prokopenko–Lizier Event-Time Hawkes Transfer Entropy"
+format:
+  html:
+    toc: true
+    code-fold: false
+    embed-resources: true
+    theme: cosmo
+    html-math-method: katex
+engine: julia
+julia:
+  exeflags: ["--project=@."]
+---
+
+## Overview
+
+Discretizing continuous trajectories into quantile or hurdle bins works well for low-dimensional discrete surveillance counts, but two modern surveillance settings benefit directly from **bin-free** and **clock-continuous** estimators:
+
+1. **Continuous-state trajectories (`continuous_arimoto_te`):** Viral wastewater concentrations, environmental covariates, and clinical incidence rates can exhibit either smooth monotone dependence (captured cleanly by marginal-invariant **Gaussian-copula Arimoto–Rényi TE**, including regime-heteroscedastic order-$q$ weighting) or strongly **nonlinear / non-monotone** coupling (captured by nonparametric **$k$-nearest-neighbor** estimators: exact Frenzel–Pompe / Kraskov–Stögbauer–Grassberger **KSG-1** at $q = 1$ and **Leonenko–Pronzato–Savani** order-$q$ Rényi TE for general $q > 0$).
+2. **Raw continuous-time event streams (`point_process_te`):** Individual case notification timestamps, emergency department arrival times, or genomic cluster detections arrive as continuous-time point processes $(t^x_i), (t^y_j)$ rather than binned weekly counts. Following **Spinney, Prokopenko & Lizier (2017)**, `point_process_te` computes exact continuous-time transfer entropy rates directly on raw event timestamps via globally concave exponential-kernel Hawkes conditional-intensity maximum likelihood (`O(n_x + n_y)` Veen–Schoenberg EM), paired with boundary-corrected Wilks likelihood-ratio tests and circular event-shift surrogates.
+
+```{julia}
+using Random, Statistics, Printf
+using CairoMakie
+using RenyiTransferEntropy
+
+set_theme!(Theme(fontsize = 12, Axis = (topspinevisible = false, rightspinevisible = false)))
+```
+
+## 1. Continuous-State Gaussian-Copula & Heteroscedastic Arimoto–Rényi TE
+
+Under a homoscedastic multivariate Gaussian copula, conditional differential Arimoto–Rényi entropy shifts uniformly by $\frac{\ln q}{2(q - 1)}$ in both reduced and full models, so homoscedastic Gaussian-copula transfer entropy is order-invariant ($T^A_q = \frac{1}{2}\log_2(\sigma^2_{\text{red}} / \sigma^2_{\text{full}})$) and invariant to any strictly increasing marginal transform. When conditional residual variance varies across epidemic regimes (`heteroscedastic_strata >= 2`), the Arimoto order $q$ reweights tight versus volatile regimes via $\sigma(c)^{(1-q)/q}$.
+
+```{julia}
+rng = MersenneTwister(2026)
+n = 1400
+
+# (A) Linear Gaussian VAR(1) with known exact analytical TE = 0.5 * log2((0.7^2 + 0.5^2) / 0.5^2)
+x_lin = randn(rng, n)
+y_lin = zeros(n)
+for t in 1:(n - 1)
+    y_lin[t + 1] = 0.6 * y_lin[t] + 0.7 * x_lin[t] + 0.5 * randn(rng)
+end
+true_te_lin = 0.5 * log2((0.7^2 + 0.5^2) / 0.5^2)
+
+r_fwd = continuous_arimoto_te(x_lin, y_lin; q = 1.0, method = :gaussian_copula, n_boot = 60, rng = MersenneTwister(1))
+r_rev = continuous_arimoto_te(y_lin, x_lin; q = 1.0, method = :gaussian_copula, n_boot = 60, rng = MersenneTwister(2))
+r_exp = continuous_arimoto_te(x_lin, exp.(0.4 .* y_lin); q = 2.0, method = :gaussian_copula, n_boot = 0)
+
+@printf("Exact linear Gaussian truth = %.4f bits\n", true_te_lin)
+println("Forward  X -> Y:      ", r_fwd)
+println("Reverse  Y -> X:      ", r_rev)
+@printf("Monotone exp(Y) TE:   %.4f bits (exact invariance diff = %.2e)\n", r_exp.te, abs(r_exp.te - r_fwd.te))
+
+# (B) Surge-heteroscedastic coupling: X drives Y primarily during elevated-state regimes (Y_t > 0)
+xh = randn(rng, 1800)
+yh = zeros(1800)
+for t in 1:1799
+    coup = yh[t] > 0.0 ? 0.85 : 0.05
+    yh[t + 1] = 0.5 * yh[t] + coup * xh[t] + 0.4 * randn(rng)
+end
+qs_het = [0.4, 0.7, 1.0, 1.5, 2.0, 3.0]
+het_te = [continuous_arimoto_te(xh, yh; q = qv, method = :gaussian_copula, heteroscedastic_strata = 3, n_boot = 0).te for qv in qs_het]
+for (qv, tv) in zip(qs_het, het_te)
+    @printf("  Heteroscedastic Arimoto q = %.1f -> TE = %.4f bits\n", qv, tv)
+end
+```
+
+## 2. Nonparametric $k$-NN Continuous-State Rényi TE (KSG & Leonenko–Pronzato–Savani)
+
+When source $X_t$ drives $Y_{t+1}$ through a **non-monotone nonlinear** mechanism—for example, quadratic forcing $Y_{t+1} = 0.4 Y_t + 0.9 (X_t^2 - 1) + 0.3\varepsilon_t$ where both extreme lows and extreme highs of an environmental covariate trigger incidence surges—linear and Gaussian-copula correlations vanish, whereas nonparametric $k$-NN KSG ($q = 1$) and Leonenko–Pronzato–Savani ($q \ne 1$) estimators recover the directed flow cleanly.
+
+```{julia}
+rng2 = MersenneTwister(2027)
+n_nl = 550
+x_nl = randn(rng2, n_nl)
+y_nl = zeros(n_nl)
+for t in 1:(n_nl - 1)
+    y_nl[t + 1] = 0.4 * y_nl[t] + 0.9 * (x_nl[t]^2 - 1.0) + 0.3 * randn(rng2)
+end
+
+nl_gcop  = continuous_arimoto_te(x_nl, y_nl; q = 1.0, method = :gaussian_copula, n_boot = 40, rng = MersenneTwister(10))
+nl_ksg   = continuous_arimoto_te(x_nl, y_nl; q = 1.0, method = :knn, k_nn = 5, n_boot = 30, n_surr = 39, rng = MersenneTwister(11))
+nl_lps05 = continuous_arimoto_te(x_nl, y_nl; q = 0.5, method = :knn, k_nn = 6, n_boot = 30, n_surr = 39, rng = MersenneTwister(12))
+nl_lps20 = continuous_arimoto_te(x_nl, y_nl; q = 2.0, method = :knn, k_nn = 6, n_boot = 30, n_surr = 39, rng = MersenneTwister(13))
+nl_rev   = continuous_arimoto_te(y_nl, x_nl; q = 1.0, method = :knn, k_nn = 5, n_boot = 0,  n_surr = 39, rng = MersenneTwister(14))
+
+println("Quadratic coupling (Gaussian copula): ", nl_gcop)
+println("Quadratic coupling (k-NN KSG q=1.0):  ", nl_ksg)
+println("Quadratic coupling (k-NN LPS q=0.5):  ", nl_lps05)
+println("Quadratic coupling (k-NN LPS q=2.0):  ", nl_lps20)
+println("Reverse direction  (k-NN KSG Y->X):   ", nl_rev)
+```
+
+## 3. Continuous-Time Point-Process Transfer Entropy on Raw Event Timestamps
+
+Now suppose we observe raw, unbinned arrival timestamps from two linked surveillance event streams (for example, upstream clinical/sentinel alerts $t^x_i$ triggering downstream hospital-admission clusters $t^y_j$ via a bivariate Hawkes point process with cross-excitation branching ratio $\alpha_{yx} = 0.55$ and zero reverse excitation $\alpha_{xy} = 0$). `point_process_te` estimates the Spinney–Prokopenko–Lizier (2017) transfer entropy rate directly on the event times without choosing a binning grid.
+
+```{julia}
+rng3 = MersenneTwister(2028)
+sim_pp = simulate_hawkes_pair(500.0; μx = 0.45, μy = 0.30, αxx = 0.20, αyy = 0.20,
+                              αyx = 0.55, αxy = 0.0, β = 1.0, rng = rng3)
+
+pp_fwd = point_process_te(sim_pp.tx, sim_pp.ty; t_start = 0.0, t_end = 500.0,
+                          betas = [0.4, 0.8, 1.0, 2.0], n_surr = 79, rng = MersenneTwister(21))
+pp_rev = point_process_te(sim_pp.ty, sim_pp.tx; t_start = 0.0, t_end = 500.0,
+                          betas = [0.4, 0.8, 1.0, 2.0], n_surr = 79, rng = MersenneTwister(22))
+
+println("Point-process X -> Y: ", pp_fwd)
+println("Point-process Y -> X: ", pp_rev)
+
+# Sweep across cross-excitation strength α_yx ∈ [0.0, 0.65]
+alphas_yx = [0.0, 0.15, 0.30, 0.45, 0.60]
+pp_rates_fwd = Float64[]
+pp_rates_rev = Float64[]
+pp_est_ayx   = Float64[]
+for (i, ayx) in enumerate(alphas_yx)
+    sp = simulate_hawkes_pair(450.0; μx = 0.45, μy = 0.30, αxx = 0.20, αyy = 0.20,
+                              αyx = ayx, αxy = 0.0, β = 1.0, rng = MersenneTwister(300 + i))
+    rf = point_process_te(sp.tx, sp.ty; t_start = 0.0, t_end = 450.0, betas = [1.0], n_surr = 0)
+    rr = point_process_te(sp.ty, sp.tx; t_start = 0.0, t_end = 450.0, betas = [1.0], n_surr = 0)
+    push!(pp_rates_fwd, rf.te_rate)
+    push!(pp_rates_rev, rr.te_rate)
+    push!(pp_est_ayx, rf.branching_yx)
+end
+```
+
+## 4. Visual Summary: Continuous-State Nonlinear Detection & Point-Process Coupling
+
+```{julia}
+fig = Figure(size = (1100, 420), figure_padding = 14)
+
+# Panel A: Nonlinear quadratic coupling (Gaussian copula vs k-NN KSG & LPS)
+ax1 = Axis(fig[1, 1]; title = "A. Quadratic Coupling: Copula vs. k-NN Rényi TE",
+           ylabel = "Effective / Debiased TE (bits)",
+           xticks = (1:5, ["GCop\n(q=1)", "k-NN KSG\n(q=1)", "k-NN LPS\n(q=0.5)", "k-NN LPS\n(q=2.0)", "Reverse\nY→X"]))
+hlines!(ax1, [0.0]; color = :black, linestyle = :dash)
+barplot!(ax1, 1:5, [nl_gcop.te_debiased, nl_ksg.te_debiased, nl_lps05.te_debiased, nl_lps20.te_debiased, nl_rev.te_debiased];
+         color = ["#6E7781", "#0072B2", "#E69F00", "#009E73", "#D55E00"], width = 0.55)
+
+# Panel B: Heteroscedastic Arimoto q-spectrum
+ax2 = Axis(fig[1, 2]; title = "B. Heteroscedastic Continuous Arimoto TE",
+           xlabel = "Arimoto Order q", ylabel = "Transfer Entropy (bits)")
+scatterlines!(ax2, qs_het, het_te; color = "#0072B2", linewidth = 2.4, markersize = 8)
+
+# Panel C: Continuous-time Hawkes TE rate across α_yx
+ax3 = Axis(fig[1, 3]; title = "C. Continuous-Time Hawkes TE Rate",
+           xlabel = "True Cross-Excitation α_yx", ylabel = "TE Rate (bits / unit time)")
+scatterlines!(ax3, alphas_yx, pp_rates_fwd; color = "#009E73", linewidth = 2.5, markersize = 8, label = "Forward X → Y")
+scatterlines!(ax3, alphas_yx, pp_rates_rev; color = "#D55E00", linestyle = :dash, linewidth = 2.0, markersize = 7, label = "Reverse Y → X (null)")
+axislegend(ax3; position = :lt)
+
+fig
+```
+
+## Summary
+
+- **`continuous_arimoto_te(..., method = :gaussian_copula)`** delivers fast, marginal-invariant continuous-state TE with exact finite-sample digamma debiasing, partial-$F$ analytical $p$-values, block-bootstrap CIs, and optional regime-heteroscedastic order-$q$ sensitivity.
+- **`continuous_arimoto_te(..., method = :knn)`** captures arbitrary nonlinear and non-monotone continuous dependence via exact KSG-1 ($q = 1$) and Leonenko–Pronzato–Savani ($q \ne 1$) $k$-NN estimators with surrogate nulls.
+- **`point_process_te`** removes time discretization entirely on raw event streams, computing exact Spinney–Prokopenko–Lizier continuous-time transfer entropy rates via globally concave Hawkes MLE with boundary Wilks LRT and circular event-shift surrogates.
