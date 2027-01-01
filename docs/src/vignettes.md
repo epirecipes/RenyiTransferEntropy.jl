@@ -187,6 +187,14 @@ Order-independent Arimoto–Rényi PCMCI / PCMCI+ (`discover_causal_network`) fo
 
 **Capabilities:** `discover_causal_network`, `CausalDiscoveryResult`, `simulate_var_network`, `causal_graph_metrics`, `causal_flow_graph`, `plot_causal_network`
 
+## 21. Project Tycho 48-Stream Multi-Pathogen Causal Discovery (PCMCI+)
+
+Real-world three-tier causal discovery on 22 years of 12-city × 4-pathogen US Project Tycho surveillance (1924–1945): 99.85% negative-control pruning (674 → 1), unsupervised geographic corridor recovery with `GraphsExt`, surge vs. bulk heteroscedastic q-spectra across pathogens, and targeted KSG-1 nonlinear follow-up.
+
+[**Open rendered vignette →**](vignettes/21_tycho_multipathogen_causal_discovery.html) · *Builds on: 12, 18, 20*
+
+**Capabilities:** `discover_causal_network`, `continuous_arimoto_te`, `causal_flow_graph`, `adjust_pvalues`, `TablesExt`, `GraphsExt`
+
 
 ## Scope & Feature Maturity
 
@@ -202,8 +210,8 @@ Order-independent Arimoto–Rényi PCMCI / PCMCI+ (`discover_causal_network`) fo
 | Compositional Arimoto–Rényi TE & Analytical UQ (`hierarchical_arimoto_decomposition`, `blackwell_garbling_ratio`, `coarse_grain_blocks`, `coarse_grain_spectrum`, `arimoto_pid`, `arimoto_influence_uq`, `phase_split_bct_te`, `dirichlet_arimoto_posterior`, `confounder_sensitivity_bounds`, `sequential_evalue_te`) | 16 | Pure-stdlib exact non-negative telescoping layer peeling, Blackwell garbling contraction, disjoint coarse-graining spectra, order-$q$ PID, exact second-order generalized Miller–Madow bias & influence-function HAC SE, surrogate-free generalized Wilks boundary $p$-values, phase-split exact multi-step BCT, hierarchical Dirichlet–Arimoto posteriors, $\Gamma$-confounder bounds, and anytime-valid sequential e-processes |
 | Incomplete, Asynchronous & Non-Overlapping Streams (`ipw_arimoto_te`, `rubin_mi_arimoto_te`, `manski_missingness_bounds`, `exact_mnar_breakdown_delta`, `overlap_shrinkage_arimoto_te`, `clock_window_arimoto_te`, `bridge_nonoverlap_bounds`) | 17 | Pure-stdlib MAR stratum-$1/\pi_c$ IPW & doubly robust RRZ AIPW with calibrated HAC CIs, per-stratum Type-II MLE EB-shrunk joint MI + Rubin's rules, exact universal MNAR credal-ball breakdown $\delta^*$ & Frank–Wolfe bounds, JSD-guarded short-overlap prior centering, irregular clock-window alignment, and zero-overlap bridge SDPI & Fréchet–Hoeffding bounds |
 | Continuous-State & Continuous-Time Point-Process TE (`continuous_arimoto_te`, `point_process_te`, `multivariate_point_process_te`, `simulate_hawkes_pair`, `simulate_hawkes_network`) | 18–19 | Pure-stdlib bin-free Gaussian-copula & stratum-specific heteroscedastic Arimoto TE (continuous across $q=1$, univariate/multivariate `z`, partial-$F$ / Newey–West HAC Wald $p$-values), Mesner–Shalizi tie-safe $k$-NN KSG-1 (`:knn`) & continuous z-score LPS Jizba–Rényi (`:knn_jks`) with Runge local-neighborhood surrogates, and conditional/multivariate Spinney–Prokopenko–Lizier Hawkes event-stream TE via time-unit-invariant SQUAREM-EM |
-| Automated Multivariate Causal Discovery (`discover_causal_network`, `CausalDiscoveryResult`, `simulate_var_network`, `causal_graph_metrics`) | 20 | Pure-stdlib Arimoto–Rényi PCMCI / PCMCI+: order-independent `PC_1` parent pruning, MCI conditioning on target + shifted source parents, joint lagged–contemporaneous skeleton search, conservative collider & simultaneous-snapshot Meek R1–R3 orientation, joint/separate BH/BY/Holm multiplicity, heteroscedastic order-$q$ joint cross-stratum HAC, nonlinear KSG-1, and discrete Arimoto modes |
-| Optional Weak-Dependency Extensions (`AssociationsExt`, `TablesExt`, `GraphsExt`, `MakieExt`) | 5, 19–20 | Zero-cost Julia 1.9+ extensions (`ext/`): `associations_renyi_te`, `Tables.jl` table inputs/outputs, `Graphs.SimpleDiGraph` `causal_flow_graph`, and Okabe–Ito `Makie` recipes (`plot_q_spectrum`, `plot_qh_heatmap`, `plot_causal_network`, `plot_mnar_breakdown`, `plot_point_process_intensity`) |
+| Automated Multivariate Causal Discovery (`discover_causal_network`, `CausalDiscoveryResult`, `simulate_var_network`, `causal_graph_metrics`) | 20–21 | Pure-stdlib Arimoto–Rényi PCMCI / PCMCI+: order-independent `PC_1` parent pruning, MCI conditioning on target + shifted source parents, joint lagged–contemporaneous skeleton search, conservative collider & simultaneous-snapshot Meek R1–R3 orientation, joint/separate BH/BY/Holm multiplicity, heteroscedastic order-$q$ joint cross-stratum HAC, nonlinear KSG-1, and discrete Arimoto modes |
+| Optional Weak-Dependency Extensions (`AssociationsExt`, `TablesExt`, `GraphsExt`, `MakieExt`) | 5, 19–21 | Zero-cost Julia 1.9+ extensions (`ext/`): `associations_renyi_te`, `Tables.jl` table inputs/outputs, `Graphs.SimpleDiGraph` `causal_flow_graph`, and Okabe–Ito `Makie` recipes (`plot_q_spectrum`, `plot_qh_heatmap`, `plot_causal_network`, `plot_mnar_breakdown`, `plot_point_process_intensity`) |
 
 ## Which Estimator or Conditioning Strategy Should I Use?
 

@@ -1,0 +1,343 @@
+---
+title: "21. Project Tycho 48-Stream Multi-Pathogen Causal Discovery (Arimoto–Rényi PCMCI+)"
+subtitle: "Three-Tier Confounder Pruning (674 → 1 Negative Controls), Unsupervised US Corridor Recovery, Surge vs. Bulk q-Spectra, and Nonlinear KSG-1 Follow-Up"
+format:
+  html:
+    toc: true
+    code-fold: false
+    embed-resources: true
+    theme: cosmo
+    html-math-method: katex
+engine: julia
+julia:
+  exeflags: ["--project=@."]
+---
+
+## Overview
+
+In [Vignette 12](12_tycho_multipathogen_falsification.qmd), we used calendar-conditioned pairwise transfer entropy to show that naive screens light up `12/12` US cities for cross-pathogen links driven by shared school-term seasonality. In [Vignette 20](20_causal_network_discovery_pcmci.qmd), we introduced automated multivariate causal graph discovery via `discover_causal_network` (**Arimoto–Rényi PCMCI+**).
+
+Here we bring both together on the full **48-stream Project Tycho multi-pathogen panel** (`12` major US cities $\times$ `4` childhood infections: `Measles`, `Scarlet Fever`, `Pertussis`, and `Diphtheria`) over the high-coverage 22-year overlap window **1924–1945** ($N = 1{,}148$ weeks, $\ge 98.3\%$ per-stream coverage). This single dataset provides a stringent **three-tier empirical benchmark**:
+
+- **Tier 1 (Positive Control — Within-Pathogen, Cross-City):** $528$ directed ($264$ undirected) pairs capturing genuine inter-urban transmission corridors and metropolitan synchronization.
+- **Tier 2 (Scientific Target — Within-City, Cross-Pathogen):** $144$ directed ($72$ undirected) pairs testing ecological interference (Rohani et al. 2003), immunomodulation (Mina et al. 2015), and shared local municipal reporting shocks.
+- **Tier 3 (Large-Scale Negative Control — Cross-City, Cross-Pathogen):** $1{,}584$ directed ($792$ undirected) pairs (e.g., *Wichita Measles* $\to$ *Providence Diphtheria*) that should collapse toward zero once shared seasonality, secular trends, and multivariate histories are conditioned out.
+
+```{julia}
+using Dates, LinearAlgebra, Printf, Random, Statistics
+using Tables, Graphs, CairoMakie
+using RenyiTransferEntropy
+
+include("tycho_helpers.jl")
+set_tycho_theme!()
+
+const CITY_COORDS = Dict(
+    "WASHINGTON_DC"  => (38.9072, -77.0369), "CHICAGO_IL"     => (41.8781, -87.6298),
+    "DETROIT_MI"     => (42.3314, -83.0458), "BALTIMORE_MD"   => (39.2904, -76.6122),
+    "MILWAUKEE_WI"   => (43.0389, -87.9065), "SYRACUSE_NY"    => (43.0481, -76.1474),
+    "SPRINGFIELD_MA" => (42.1015, -72.5898), "CLEVELAND_OH"   => (41.4993, -81.6944),
+    "PROVIDENCE_RI"  => (41.8240, -71.4128), "NEW YORK_NY"    => (40.7128, -74.0060),
+    "WICHITA_KS"     => (37.6872, -97.3301), "MINNEAPOLIS_MN" => (44.9778, -93.2650),
+)
+const SHORT_CITY = Dict(
+    "WASHINGTON_DC"  => "DC",  "CHICAGO_IL"     => "CHI", "DETROIT_MI"     => "DET",
+    "BALTIMORE_MD"   => "BAL", "MILWAUKEE_WI"   => "MIL", "SYRACUSE_NY"    => "SYR",
+    "SPRINGFIELD_MA" => "SPR", "CLEVELAND_OH"   => "CLE", "PROVIDENCE_RI"  => "PVD",
+    "NEW YORK_NY"    => "NYC", "WICHITA_KS"     => "ICT", "MINNEAPOLIS_MN" => "MSP",
+)
+const SHORT_PATH = Dict(
+    "MEASLES" => "Measles", "SCARLET FEVER" => "Scarlet",
+    "WHOOPING COUGH [PERTUSSIS]" => "Pertussis", "DIPHTHERIA" => "Diphtheria",
+)
+
+function haversine_km(c1::String, c2::String)
+    lat1, lon1 = CITY_COORDS[c1]; lat2, lon2 = CITY_COORDS[c2]
+    dlat = deg2rad(lat2 - lat1); dlon = deg2rad(lon2 - lon1)
+    a = sin(dlat / 2)^2 + cos(deg2rad(lat1)) * cos(deg2rad(lat2)) * sin(dlon / 2)^2
+    return 2.0 * 6371.0 * asin(min(1.0, sqrt(a)))
+end
+
+mp = load_tycho_multipathogen_panel()
+keep = findall(>=(Date(1924, 1, 1)), mp.dates)
+dates = mp.dates[keep]
+N = length(dates)
+raw_cols = first.(sort(collect(mp.col_lookup); by = last))
+cities = [String(split(nm, '|')[1]) for nm in raw_cols]
+pathogens = [String(split(nm, '|')[2]) for nm in raw_cols]
+short_names = [SHORT_CITY[cities[k]] * ":" * SHORT_PATH[pathogens[k]] for k in eachindex(raw_cols)]
+
+X_lvl = [isfinite(mp.Y[t, j]) ? log1p(max(0.0, mp.Y[t, j])) : NaN for t in keep, j in eachindex(raw_cols)]
+X_gr = [isfinite(X_lvl[t, j]) && isfinite(X_lvl[t - 1, j]) ? X_lvl[t, j] - X_lvl[t - 1, j] : NaN
+        for t in 2:N, j in eachindex(raw_cols)]
+
+doy = [dayofyear(d) for d in dates]
+H_lvl = hcat(sin.(2pi .* doy ./ 365.25), cos.(2pi .* doy ./ 365.25),
+             sin.(4pi .* doy ./ 365.25), cos.(4pi .* doy ./ 365.25),
+             collect(range(-1.0, 1.0; length = N)))
+h_names = ["Sin52", "Cos52", "Sin26", "Cos26", "TimeTrend"]
+@printf("Aligned 1924–1945 panel: N = %d weeks, M = %d streams (+ 5 school-term/trend covariates = 53 nodes)\n",
+        N, size(X_lvl, 2))
+```
+
+## 1. Joint 48-Stream Three-Tier Pruning: Pairwise vs. PCMCI vs. PCMCI+
+
+We compare four discovery strategies on log case levels ($\log(1 + C_t)$, `max_lag = 3` weeks, BH $\alpha = 0.05$):
+
+1. **Pairwise Gaussian-Copula TE** (no multivariate parent conditioning);
+2. **PCMCI (No Season)** (`48` disease–city nodes only);
+3. **PCMCI (+ Season/Trend)** (`53` nodes including 1st & 2nd annual harmonics + linear trend);
+4. **PCMCI+ (+ Season/Trend)** adding contemporaneous (`lag-0`) skeleton search with conservative explaining-away collider orientation (`collider_rule = :conservative`).
+
+```{julia}
+function tier_counts_lagged(adj::AbstractMatrix{Bool}, cities, pathogens)
+    t1 = t2 = t3 = 0
+    for i in 1:48, j in 1:48
+        (i == j || !adj[i, j]) && continue
+        same_c = cities[i] == cities[j]; same_p = pathogens[i] == pathogens[j]
+        same_p && !same_c ? (t1 += 1) : same_c && !same_p ? (t2 += 1) : (t3 += 1)
+    end
+    r1, r2, r3 = t1 / 528.0, t2 / 144.0, t3 / 1584.0
+    return (t1 = t1, t2 = t2, t3 = t3, r1 = r1, r2 = r2, r3 = r3, enr13 = r3 > 0 ? r1 / r3 : Inf)
+end
+
+function tier_counts_lag0(cg::Matrix{Symbol}, cities, pathogens)
+    t1 = t2 = t3 = 0
+    for i in 1:48, j in (i + 1):48
+        (cg[i, j] === :none && cg[j, i] === :none) && continue
+        same_c = cities[i] == cities[j]; same_p = pathogens[i] == pathogens[j]
+        same_p && !same_c ? (t1 += 1) : same_c && !same_p ? (t2 += 1) : (t3 += 1)
+    end
+    r1, r2, r3 = t1 / 264.0, t2 / 72.0, t3 / 792.0
+    return (t1 = t1, t2 = t2, t3 = t3, r1 = r1, r2 = r2, r3 = r3,
+            enr13 = r3 > 0 ? r1 / r3 : Inf, enr23 = r3 > 0 ? r2 / r3 : Inf)
+end
+
+lagged_adj(r::CausalDiscoveryResult, Msub::Int) = BitMatrix(
+    i != j && any(l -> isfinite(r.pvalue_adj[i, j, l]) && r.pvalue_adj[i, j, l] <= r.alpha, 1:r.max_lag)
+    for i in 1:Msub, j in 1:Msub
+)
+
+# (1) Naive pairwise Gaussian-copula (L = 3, BH)
+p_pw = ones(48, 48, 3)
+for i in 1:48, j in 1:48, l in 1:3
+    i == j && continue
+    r = continuous_arimoto_te(X_lvl[:, i], X_lvl[:, j]; h = l, method = :gaussian_copula, n_boot = 0)
+    p_pw[i, j, l] = isfinite(r.pvalue) ? r.pvalue : 1.0
+end
+coords_pw = [(i, j, l) for i in 1:48 for j in 1:48 for l in 1:3 if i != j]
+pa_pw = adjust_pvalues([p_pw[c...] for c in coords_pw]; method = :bh)
+adj_pw = falses(48, 48)
+for (idx, (i, j, _)) in enumerate(coords_pw); pa_pw[idx] <= 0.05 && (adj_pw[i, j] = true); end
+
+# (2)–(4) Multivariate Arimoto–Rényi PCMCI & PCMCI+
+X53 = hcat(X_lvl, H_lvl)
+names53 = vcat(short_names, h_names)
+r_ns  = discover_causal_network(X_lvl; names = short_names, max_lag = 3, alpha = 0.05, pc_alpha = 0.05, adjust = :bh)
+r_st  = discover_causal_network(X53; names = names53, max_lag = 3, alpha = 0.05, pc_alpha = 0.05, adjust = :bh)
+r_pcp = discover_causal_network(X53; names = names53, max_lag = 3, alpha = 0.05, pc_alpha = 0.05, adjust = :bh,
+                                include_contemporaneous = true, collider_rule = :conservative, max_conds_dim = 2)
+
+tc_pw  = tier_counts_lagged(adj_pw, cities, pathogens)
+tc_ns  = tier_counts_lagged(lagged_adj(r_ns, 48), cities, pathogens)
+tc_st  = tier_counts_lagged(lagged_adj(r_st, 48), cities, pathogens)
+tc_pcp = tier_counts_lagged(lagged_adj(r_pcp, 48), cities, pathogens)
+l0_pcp = tier_counts_lag0(r_pcp.contemp_graph, cities, pathogens)
+
+for (lbl, tc) in [("Pairwise GCop (L=3)   ", tc_pw), ("PCMCI (No Season)     ", tc_ns),
+                  ("PCMCI (+ Season/Trend)", tc_st), ("PCMCI+ (Lagged)       ", tc_pcp)]
+    @printf("%s | T1=%3d (%4.1f%%) | T2=%2d (%4.1f%%) | T3=%3d (%4.1f%%) | Enr(T1/T3)=%4.1fx\n",
+            lbl, tc.t1, 100tc.r1, tc.t2, 100tc.r2, tc.t3, 100tc.r3, tc.enr13)
+end
+@printf("PCMCI+ (Lag-0 Sync)    | T1=%3d (%4.1f%%) | T2=%2d (%4.1f%%) | T3=%3d (%4.1f%%) | Enr(T1/T3)=%4.1fx, Enr(T2/T3)=%4.1fx\n",
+        l0_pcp.t1, 100l0_pcp.r1, l0_pcp.t2, 100l0_pcp.r2, l0_pcp.t3, 100l0_pcp.r3, l0_pcp.enr13, l0_pcp.enr23)
+```
+
+Let's visualize the three-tier pruning cliff and enrichment ratios:
+
+```{julia}
+fig1 = Figure(size = (880, 380))
+ax1 = Axis(fig1[1, 1];
+           title = "Three-Tier Causal Pruning on 48 Tycho Streams (1924–1945, BH α = 0.05)",
+           ylabel = "Significant Pair Rate (%, log scale)", yscale = log10,
+           xticks = (1:5, ["Pairwise\nGCop", "PCMCI\n(No Season)", "PCMCI\n(+Seas/Trend)", "PCMCI+\n(Lagged)", "PCMCI+\n(Lag-0)"]),
+           limits = (0.4, 5.6, 0.03, 180.0))
+
+t1_v = max.(0.04, 100 .* [tc_pw.r1, tc_ns.r1, tc_st.r1, tc_pcp.r1, l0_pcp.r1])
+t2_v = max.(0.04, 100 .* [tc_pw.r2, tc_ns.r2, tc_st.r2, tc_pcp.r2, l0_pcp.r2])
+t3_v = max.(0.04, 100 .* [tc_pw.r3, tc_ns.r3, tc_st.r3, tc_pcp.r3, l0_pcp.r3])
+enrs = [tc_pw.enr13, tc_ns.enr13, tc_st.enr13, tc_pcp.enr13, l0_pcp.enr13]
+
+barplot!(ax1, (1:5) .- 0.25, t1_v; width = 0.23, color = PAL.navy,  label = "Tier 1: Same pathogen, diff city")
+barplot!(ax1, 1:5,           t2_v; width = 0.23, color = PAL.gold,  label = "Tier 2: Same city, diff pathogen")
+barplot!(ax1, (1:5) .+ 0.25, t3_v; width = 0.23, color = PAL.coral, label = "Tier 3: Cross-city & cross-pathogen (Neg. Ctrl)")
+for k in 1:5
+    text!(ax1, k, max(t1_v[k], t3_v[k]) * 1.3; text = @sprintf("%.0f×", enrs[k]),
+          align = (:center, :bottom), fontsize = 10, font = :bold, color = PAL.navy)
+end
+axislegend(ax1; position = :rt)
+fig1
+```
+
+Naive pairwise screening flags **674/1,584 (42.6%)** impossible cross-city, cross-pathogen links (`1.9×` enrichment). Adding multivariate conditioning plus school-term harmonics eliminates **99.85%** of negative controls (`674 → 1`), lifting spatial enrichment to **`21×`** (lagged PCMCI) and **`36×`** (lag-0 PCMCI+), while isolating same-week within-city couplings (`NYC:Scarlet ↔ NYC:Diphtheria`, `MSP:Measles ↔ MSP:Pertussis`, `DET:Scarlet ↔ DET:Pertussis`) at **`33×` enrichment**!
+
+## 2. Unsupervised US Geographic Corridor Recovery by Pathogen (`GraphsExt`)
+
+Next, we run pathogen-specific 12-city PCMCI+ (`17` nodes = 12 cities + 4 school-term harmonics + linear time trend) for each of the four infections and validate recovered edges against **blind Haversine geographic distances** (never supplied to the algorithm) and `Graphs.jl` hub out-degrees via `causal_flow_graph`:
+
+```{julia}
+unique_paths = ["MEASLES", "SCARLET FEVER", "WHOOPING COUGH [PERTUSSIS]", "DIPHTHERIA"]
+path_results = Dict{String, Any}()
+
+for p_full in unique_paths
+    p_short = SHORT_PATH[p_full]
+    cols_p = findall(==(p_full), pathogens)
+    c_names = [SHORT_CITY[cities[c]] for c in cols_p]
+    X17 = hcat(X_lvl[:, cols_p], H_lvl)
+    r_p = discover_causal_network(X17; names = vcat(c_names, h_names), max_lag = 3,
+                                  alpha = 0.05, pc_alpha = 0.05, adjust = :bh,
+                                  include_contemporaneous = true, collider_rule = :conservative)
+    adj12 = lagged_adj(r_p, 12)
+    sig_d = Float64[]; non_d = Float64[]
+    for i in 1:12, j in 1:12
+        i == j && continue
+        dkm = haversine_km(cities[cols_p[i]], cities[cols_p[j]])
+        is_sig = adj12[i, j] || r_p.contemp_graph[i, j] === :directed || r_p.contemp_graph[i, j] === :undirected
+        is_sig ? push!(sig_d, dkm) : push!(non_d, dkm)
+    end
+    n_l0 = count(i < j && r_p.contemp_graph[i, j] !== :none for i in 1:12, j in 1:12)
+    g_out = causal_flow_graph(r_p)
+    outdeg = [outdegree(g_out.graph, k) for k in 1:12]
+    top3 = sortperm(outdeg; rev = true)[1:3]
+    hubs = join(["$(c_names[k])($(outdeg[k]))" for k in top3], ", ")
+    @printf("%-10s | lagged=%2d, lag-0=%2d | median edge dist = %5.0f km (non-edge %.0f km) | top hubs: %s\n",
+            p_short, count(adj12), n_l0, isempty(sig_d) ? NaN : median(sig_d), median(non_d), hubs)
+    path_results[p_short] = (res = r_p, adj12 = adj12, cols = cols_p, c_names = c_names)
+end
+```
+
+Let's map the recovered 12-city causal networks for all four pathogens onto the US coastline backdrop:
+
+```{julia}
+fig2 = Figure(size = (960, 660))
+for (idx, p_short) in enumerate(["Measles", "Scarlet", "Pertussis", "Diphtheria"])
+    row, col = divrem(idx - 1, 2) .+ 1
+    pr = path_results[p_short]
+    ax = Axis(fig2[row, col]; title = "$p_short (12 Cities, 1924–1945)",
+              xlabel = row == 2 ? "Longitude (°W)" : "",
+              ylabel = col == 1 ? "Latitude (°N)" : "",
+              limits = (-100.0, -69.5, 36.0, 46.8))
+    lines!(ax, US_COAST_LON, US_COAST_LAT; color = PAL.coast, linewidth = 1.1)
+
+    r_p = pr.res; adj12 = pr.adj12; cols_p = pr.cols; c_names = pr.c_names
+    lons = [CITY_COORDS[cities[c]][2] for c in cols_p]
+    lats = [CITY_COORDS[cities[c]][1] for c in cols_p]
+
+    # Lag-0 edges (orange dashed/solid)
+    for i in 1:12, j in (i + 1):12
+        gij = r_p.contemp_graph[i, j]; gji = r_p.contemp_graph[j, i]
+        (gij === :none && gji === :none) && continue
+        ls = (gij === :directed || gji === :directed) ? :solid : :dash
+        lines!(ax, [lons[i], lons[j]], [lats[i], lats[j]]; color = (PAL.coral, 0.85), linewidth = 1.9, linestyle = ls)
+    end
+    # Lagged directed corridors (navy arrows)
+    for i in 1:12, j in 1:12
+        (i == j || !adj12[i, j]) && continue
+        dx, dy = lons[j] - lons[i], lats[j] - lats[i]; d = hypot(dx, dy)
+        ux, uy = dx / d, dy / d
+        lines!(ax, [lons[i] + 0.55ux, lons[j] - 0.65ux], [lats[i] + 0.55uy, lats[j] - 0.65uy];
+               color = (PAL.navy, 0.90), linewidth = 2.1)
+        scatter!(ax, [lons[j] - 0.65ux], [lats[j] - 0.65uy]; color = PAL.navy, marker = :dtriangle,
+                 markersize = 9, rotation = atan(uy, ux) + pi / 2)
+    end
+    scatter!(ax, lons, lats; color = PAL.sky, markersize = 11, strokecolor = :black, strokewidth = 1.2)
+    for k in 1:12
+        dy = c_names[k] in ("DC", "NYC", "CLE") ? -0.68 : 0.60
+        dx = c_names[k] == "PVD" ? 0.65 : (c_names[k] == "BAL" ? 0.55 : 0.0)
+        text!(ax, lons[k] + dx, lats[k] + dy; text = c_names[k], fontsize = 8.5, font = :bold, align = (:center, :center))
+    end
+    if idx == 1
+        lines!(ax, [NaN], [NaN]; color = PAL.navy, linewidth = 2.1, label = "Lagged corridor")
+        lines!(ax, [NaN], [NaN]; color = PAL.coral, linewidth = 1.9, linestyle = :dash, label = "Lag-0 sync/dir")
+        axislegend(ax; position = :lb)
+    end
+end
+fig2
+```
+
+Notice the stark epidemiological separation:
+- **Measles** (`median 495 km` vs. `879 km` non-edges) displays a clear hierarchical hub-and-corridor backbone centered on **NYC**, **Baltimore**, and **Cleveland** (`DC ↔ BAL`, `NYC → PVD`, `NYC → BAL`, `NYC → DC`, `CHI ↔ MIL`, `CHI → CLE`, `DET → CLE`).
+- **Scarlet Fever** (`median 412 km` vs. `861 km`) clusters tightly into same-week (`lag-0`) regional neighbors (`DC–BAL`, `DET–CLE`, `BAL–NYC`, `DET–CHI`, `DET–MIL`).
+- **Diphtheria** loses virtually all lagged inter-city links (`0` lagged, `1` lag-0) once toxoid-era secular decline (`TimeTrend`) and school-term harmonics are controlled.
+
+## 3. Surge vs. Bulk Tail Profile ($q$-Spectrum) & Targeted Nonlinear KSG-1 Follow-Up
+
+Finally, we combine two advanced capabilities of `RenyiTransferEntropy.jl`:
+1. **Heteroscedastic Arimoto–Rényi PCMCI** (`heteroscedastic_strata = 2`, $q \in [0.35, 3.0]$) across pathogens to test whether spatial spillover concentrates in **outbreak surges** ($q < 1$) or **endemic baselines** ($q > 1$);
+2. **Targeted tie-safe KSG-1** (`method = :knn`) on key spatial, within-city cross-pathogen, and negative-control pairs to check for non-monotone couplings missed by linear Gaussian-copula projections.
+
+```{julia}
+qs = [0.35, 0.50, 1.0, 2.0, 3.0]
+q_profiles = Dict{String, Vector{Float64}}()
+for p_short in ["Measles", "Scarlet", "Pertussis"]
+    pr = path_results[p_short]
+    X17 = hcat(X_lvl[:, pr.cols], H_lvl)
+    sig_pairs = [(i, j, argmin([isfinite(pr.res.pvalue_adj[i, j, l]) ? pr.res.pvalue_adj[i, j, l] : 1.0 for l in 1:3]))
+                 for i in 1:12 for j in 1:12 if i != j && pr.adj12[i, j]]
+    vals = Float64[]
+    for q in qs
+        rh = discover_causal_network(X17; max_lag = 3, q = q, heteroscedastic_strata = 2,
+                                     alpha = 0.05, pc_alpha = 0.05, adjust = :bh)
+        push!(vals, mean(rh.te_debiased[i, j, l] for (i, j, l) in sig_pairs))
+    end
+    q_profiles[p_short] = vals ./ vals[3]  # normalize relative to q = 1.0
+end
+
+# Targeted weekly nonlinear KSG-1 vs Gaussian-copula comparison
+probe_pairs = [
+    ("NYC→PVD Measles (L=2)",    "NEW YORK_NY",   "MEASLES",                    "PROVIDENCE_RI", "MEASLES",                    2),
+    ("CHI→DET Measles (L=1)",    "CHICAGO_IL",    "MEASLES",                    "DETROIT_MI",    "MEASLES",                    1),
+    ("DET Measles→Scarlet (L=3)","DETROIT_MI",    "MEASLES",                    "DETROIT_MI",    "SCARLET FEVER",              3),
+    ("CHI Measles→Pert (L=1)",   "CHICAGO_IL",    "MEASLES",                    "CHICAGO_IL",    "WHOOPING COUGH [PERTUSSIS]", 1),
+    ("ICT Meas→PVD Diph (Neg)",  "WICHITA_KS",    "MEASLES",                    "PROVIDENCE_RI", "DIPHTHERIA",                 1),
+]
+probe_out = NamedTuple[]
+for (idx, (lbl, sc, sp, tc, tp, lag)) in enumerate(probe_pairs)
+    isrc = findfirst(k -> cities[k] == sc && pathogens[k] == sp, 1:48)
+    itgt = findfirst(k -> cities[k] == tc && pathogens[k] == tp, 1:48)
+    x = X_lvl[:, isrc]; y = X_lvl[:, itgt]
+    Zc = hcat(vcat(fill(NaN, lag + 1), x[1:(end - lag - 1)]), H_lvl[:, 1:2])
+    rg = continuous_arimoto_te(x, y; z = Zc, h = lag, target_lag = 1, method = :gaussian_copula, n_boot = 0)
+    rk = continuous_arimoto_te(x, y; z = Zc, h = lag, target_lag = 1, method = :knn, k_nn = 7, n_surr = 199,
+                               n_boot = 0, rng = MersenneTwister(9000 + idx))
+    @printf("%-26s | GCop = %+.4f (p=%.2e) | KSG-1 = %+.4f (p=%.3f)\n",
+            lbl, rg.te_debiased, rg.pvalue, rk.te_debiased, rk.pvalue)
+    push!(probe_out, (lbl = lbl, gcop = max(0.0, rg.te_debiased), ksg1 = max(0.0, rk.te_debiased),
+                      p_gc = rg.pvalue, p_kn = rk.pvalue))
+end
+
+fig3 = Figure(size = (940, 360))
+ax_l = Axis(fig3[1, 1]; title = "A. Surge vs. Bulk Heteroscedastic Profile (T_q / T_1)",
+            xlabel = "Arimoto–Rényi order q", ylabel = "Relative Heteroscedastic TE",
+            limits = (0.2, 3.15, 0.80, 1.24))
+hlines!(ax_l, [1.0]; color = PAL.muted, linestyle = :dot, linewidth = 1.3)
+vlines!(ax_l, [1.0]; color = PAL.muted, linestyle = :dash, linewidth = 1.0)
+for (p, col, mk) in [("Measles", PAL.navy, :circle), ("Scarlet", PAL.coral, :rect), ("Pertussis", PAL.teal, :utriangle)]
+    scatterlines!(ax_l, qs, q_profiles[p]; color = col, marker = mk, linewidth = 2.3, markersize = 8, label = p)
+end
+axislegend(ax_l; position = :rt)
+
+ax_r = Axis(fig3[1, 2]; title = "B. Linear Copula vs. Nonlinear KSG-1 Follow-Up",
+            ylabel = "Debiased Conditional TE (bits)",
+            xticks = (1:length(probe_out), [replace(r.lbl, " (" => "\n(") for r in probe_out]),
+            xticklabelsize = 8.2)
+barplot!(ax_r, (1:length(probe_out)) .- 0.18, [r.gcop for r in probe_out]; width = 0.34, color = PAL.navy, label = "Gaussian-Copula")
+barplot!(ax_r, (1:length(probe_out)) .+ 0.18, [r.ksg1 for r in probe_out]; width = 0.34, color = PAL.teal, label = "KSG-1 Nonlinear")
+axislegend(ax_r; position = :rt)
+fig3
+```
+
+## Summary
+
+- **Analytical Gaussian-copula PCMCI+** scales effortlessly to 50+ surveillance streams, cutting cross-city cross-pathogen negative controls from **674 to 1 (99.85%)** while recovering geographically compact transmission corridors (`355–495 km` median vs. `858–879 km` baseline) and separating rapid same-week metropolitan/municipal sync (`lag-0`) from lagged spread.
+- **Heteroscedastic order-$q$ spectra** distinguish explosive boom–bust **Measles** (surge-tilted, $q < 1$) from endemic **Scarlet Fever** (bulk-tilted, $q > 1$).
+- **Two-stage analytical + KSG-1 workflow:** Screen large panels quickly with analytical `discover_causal_network(..., method = :gaussian_copula)`, then run targeted `method = :knn` checks on candidate cross-pathogen pairs to uncover non-monotone outbreak-phase couplings (such as `CHI:Measles → Pertussis` and `DET:Measles → Scarlet`) while confirming exact nulls on negative controls.
