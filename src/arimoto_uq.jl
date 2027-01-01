@@ -129,8 +129,85 @@ function _norm_quantile_pure(p::Float64)
     end
 end
 
+# Regularized incomplete beta I_x(a, b) via Lentz continued fraction (pure stdlib)
+function _betacf_pure(a::Float64, b::Float64, x::Float64)
+    fpmin = 1e-300
+    qab = a + b; qap = a + 1.0; qam = a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    abs(d) < fpmin && (d = fpmin)
+    d = 1.0 / d
+    h = d
+    for m in 1:400
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d; abs(d) < fpmin && (d = fpmin)
+        c = 1.0 + aa / c; abs(c) < fpmin && (c = fpmin)
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d; abs(d) < fpmin && (d = fpmin)
+        c = 1.0 + aa / c; abs(c) < fpmin && (c = fpmin)
+        d = 1.0 / d
+        del = d * c
+        h *= del
+        abs(del - 1.0) <= 1e-14 && break
+    end
+    return h
+end
+
+function _betainc_reg_pure(a::Float64, b::Float64, x::Float64)
+    x <= 0.0 && return 0.0
+    x >= 1.0 && return 1.0
+    lbeta = _lgamma_pure(a) + _lgamma_pure(b) - _lgamma_pure(a + b)
+    bt = exp(a * log(x) + b * log(1.0 - x) - lbeta)
+    if x < (a + 1.0) / (a + b + 2.0)
+        return clamp(bt * _betacf_pure(a, b, x) / a, 0.0, 1.0)
+    else
+        return clamp(1.0 - bt * _betacf_pure(b, a, 1.0 - x) / b, 0.0, 1.0)
+    end
+end
+
+# Exact Student-t quantile t_{p, df} in pure stdlib (accurate to ~1e-12 for all df > 0)
+function _t_quantile_pure(p::Float64, df::Float64)
+    (0.0 < p < 1.0) || throw(ArgumentError("p must lie strictly in (0, 1)."))
+    (isfinite(df) && df > 0.0) || throw(ArgumentError("df must be finite and > 0."))
+    abs(p - 0.5) < 1e-15 && return 0.0
+    p < 0.5 && return -_t_quantile_pure(1.0 - p, df)
+    df >= 1e6 && return _norm_quantile_pure(p)
+    abs(df - 1.0) < 1e-12 && return tan(pi * (p - 0.5))
+    abs(df - 2.0) < 1e-12 && return (2.0 * p - 1.0) / sqrt(2.0 * p * (1.0 - p))
+
+    # Solve I_x(df/2, 1/2) = 2 * (1 - p) for x = df / (df + t^2) in (0, 1)
+    target = 2.0 * (1.0 - p)
+    a = 0.5 * df; b = 0.5
+    lbeta = _lgamma_pure(a) + _lgamma_pure(b) - _lgamma_pure(a + b)
+    lo = 0.0; hi = 1.0
+    z0 = _norm_quantile_pure(p)
+    t_init = z0 + (z0^3 + z0) / (4.0 * df)
+    x = clamp(df / (df + t_init * t_init), 1e-12, 1.0 - 1e-12)
+    for _ in 1:60
+        fx = _betainc_reg_pure(a, b, x) - target
+        abs(fx) <= 1e-13 && break
+        if fx < 0.0
+            lo = x
+        else
+            hi = x
+        end
+        deriv = exp((a - 1.0) * log(x) + (b - 1.0) * log(1.0 - x) - lbeta)
+        x_new = (isfinite(deriv) && deriv > 1e-300) ? (x - fx / deriv) : 0.5 * (lo + hi)
+        if !(lo < x_new < hi)
+            x_new = 0.5 * (lo + hi)
+        end
+        abs(x_new - x) <= 1e-14 * max(1.0, x) && (x = x_new; break)
+        x = x_new
+    end
+    return sqrt(df * (1.0 - x) / x)
+end
+
 # Newey–West Bartlett HAC long-run variance of a zero-mean influence-function series
 function _hac_long_run_var_pure(psi::AbstractVector{Float64}, max_lag::Int)
+    max_lag >= 0 || throw(ArgumentError("max_lag must be >= 0."))
     n = length(psi)
     n <= 1 && return 0.0
     μ = mean(psi)
@@ -238,6 +315,7 @@ function arimoto_influence_uq(
     (isfinite(qf) && qf > 0.0) || throw(ArgumentError("q must be finite and > 0."))
     (isfinite(bf) && bf > 1.0) || throw(ArgumentError("base must be finite and > 1."))
     (0.0 < lvl < 1.0) || throw(ArgumentError("level must lie strictly in (0, 1)."))
+    (max_lag === nothing || max_lag >= 0) || throw(ArgumentError("max_lag must be >= 0."))
 
     enc_y = encoder_y === nothing ? encoder : encoder_y
     sx = encode(encoder, x)
@@ -333,7 +411,7 @@ function arimoto_influence_uq(
                (abs(qf - 1.0) < 1e-10 ? 0.0 : (qf / (2.0 * (1.0 - qf) * n)) * var(gf_v) / (A_ful^2))
     bias_nats = bias_red - bias_ful
 
-    L_hac = max_lag === nothing ? max(1, floor(Int, 4.0 * (n / 100.0)^(2.0 / 9.0))) : max_lag
+    L_hac = max_lag === nothing ? max(1, h - 1, floor(Int, 4.0 * (n / 100.0)^(2.0 / 9.0))) : max_lag
     se_iid_nats = std(psi_nats) / sqrt(n)
     se_hac_nats = sqrt(_hac_long_run_var_pure(psi_nats, L_hac) / n)
 
@@ -368,7 +446,10 @@ function arimoto_influence_uq(
     wilks_mean = isempty(eigs) ? 0.0 : sum(eigs)
     wilks_var  = isempty(eigs) ? 0.0 : 2.0 * sum(abs2, eigs)
     # Satterthwaite–Patnaik gamma match: shape a = μ² / σ², scale θ = σ² / μ => x/θ ~ Gamma(a, 1)
-    pval_wilks = if wilks_mean <= 1e-12 || wilks_var <= 1e-12
+    # When isempty(eigs) (zero testable degrees of freedom, e.g., constant source), p-value is 1.0.
+    pval_wilks = if isempty(eigs)
+        1.0
+    elseif wilks_mean <= 1e-12 || wilks_var <= 1e-12
         wilks_stat <= 1e-12 ? 1.0 : 0.0
     else
         shape_a = (wilks_mean * wilks_mean) / wilks_var
@@ -403,11 +484,11 @@ partitioning the series into `h` non-overlapping thinned phase chains `t ≡ r (
 (`r = 1, ..., h`). Each phase chain forms an exact joint likelihood without overlapping
 multi-step transitions, resolving composite-likelihood inflation at `h > 1`:
 - `phase_log_bf10`: exact disjoint `X`-inclusion `log BF_10` on each of the `h` phase chains
-- `log_bf10_mean`: arithmetic mean across phases (exact effective single-chain log BF)
+- `log_bf10_mean`: arithmetic mean across phases (per-phase average exact log Bayes factor, summarizing single-chain evidence rather than a joint multi-phase Bayes factor across dependent phases)
 - `log_bf10_median`: robust median across phases
 - `log_bf10_composite`: standard overlapping-transition composite `log BF_10` for direct comparison
 - `inflation_factor`: ratio `log_bf10_composite / log_bf10_mean` (typically `≈ h`)
-- `pip`: posterior inclusion probability under the calibrated mean exact `log BF_10`
+- `pip`: posterior inclusion probability calibrated to the per-phase mean exact `log BF_10`
 """
 struct PhaseSplitBCTResult
     phase_log_bf10::Vector{Float64}
@@ -458,6 +539,11 @@ function phase_split_bct_te(
     rng::AbstractRNG = Random.default_rng(),
 )
     h >= 1 || throw(ArgumentError("h must be >= 1."))
+    max_lag >= 1 || throw(ArgumentError("max_lag must be >= 1."))
+    (isfinite(Float64(q)) && Float64(q) > 0.0) || throw(ArgumentError("q must be finite and > 0."))
+    (isfinite(Float64(alpha)) && Float64(alpha) > 0.0) || throw(ArgumentError("alpha must be finite and > 0."))
+    (0.0 < Float64(prior_edge) < 1.0) || throw(ArgumentError("prior_edge must lie strictly in (0, 1)."))
+    n_draws >= 1 || throw(ArgumentError("n_draws must be >= 1."))
     length(x) == length(y) || throw(DimensionMismatch("x and y must have equal length."))
     enc_y = encoder_y === nothing ? encoder : encoder_y
     sx = encode(encoder, x)
@@ -545,10 +631,13 @@ end
         rng::AbstractRNG=Random.default_rng(),
     ) -> DirichletArimotoResult
 
-Sample from the hierarchical Dirichlet–Arimoto posterior over coherent joint conditional
-tables `p(y | c, x) ~ Dir(n_{c,x,y} + α · p̂(y | c))` and marginal weights `w_{c,x} ~ Dir(n_{c,x} + α/K_x)`,
-enforcing marginal coherence `p(y | c) = ∑_x w_{x|c} p(y | c, x)` on every draw so that
-every draw satisfies `T^A_q >= 0` identically and avoids plug-in upward bias in sparse strata.
+Sample from the empirical-Bayes hierarchical Dirichlet–Arimoto posterior over coherent joint
+conditional tables `p(y | c, x) ~ Dir(n_{c,x,y} + α · p̂(y | c))` with Jeffreys stratum and
+source weights `w_c ~ Dir(n_c + 0.5)`, `w_{x|c} ~ Dir(n_{c,x} + 0.5)`, enforcing marginal
+coherence `p(y | c) = ∑_x w_{x|c} p(y | c, x)` on every draw so that every draw satisfies
+`T^A_q >= 0` identically. Centering on `p̂(y | c)` shrinks sparse cells toward conditional
+independence (mitigating plug-in upward bias, though strictly non-negative posterior draws
+retain positive mass near the `T^A_q = 0` boundary).
 """
 function dirichlet_arimoto_posterior(
     x::AbstractVector{<:Real},
@@ -574,8 +663,10 @@ function dirichlet_arimoto_posterior(
 )
     qf = Float64(q); bf = Float64(base); af = Float64(alpha); lvl = Float64(level)
     (isfinite(qf) && qf > 0.0) || throw(ArgumentError("q must be finite and > 0."))
+    (isfinite(bf) && bf > 1.0) || throw(ArgumentError("base must be finite and > 1."))
     (isfinite(af) && af > 0.0) || throw(ArgumentError("alpha must be finite and > 0."))
     (0.0 < lvl < 1.0) || throw(ArgumentError("level must lie strictly in (0, 1)."))
+    n_draws >= 1 || throw(ArgumentError("n_draws must be >= 1."))
 
     enc_y = encoder_y === nothing ? encoder : encoder_y
     sx = encode(encoder, x); sy = encode(enc_y, y)
@@ -747,32 +838,37 @@ confounder-adjusted transfer entropy `T^A_q(X -> Y | C, U)` as a function of the
 hidden confounder predictive strength `Γ`:
 
 Since `T^A_q(X -> Y | C, U) - T^A_q(X -> Y | C) = T^A_q(U -> Y | C, X) - T^A_q(U -> Y | C)`
-by exact Arimoto telescoping (and both terms are non-negative), bounding both by `[0, Γ]`
-yields exact worst-case bounds `[max(0, te_obs - Γ), te_obs + Γ]` and breakdown point `Γ* = max(0, te_obs)`.
+by exact Arimoto telescoping, and each confounder term lies in `[0, Γ]`, their difference
+lies in `[-Γ, +Γ]`, yielding exact worst-case bounds `[max(0, te_obs - Γ), max(0, te_obs) + Γ]`
+and breakdown point `Γ* = max(0, te_obs)`.
 """
 function confounder_sensitivity_bounds(te_obs::Real, gamma_grid::AbstractVector{<:Real})
     to = Float64(te_obs)
+    isfinite(to) || throw(ArgumentError("te_obs must be finite."))
     gs = Float64.(gamma_grid)
-    all(>=(0.0), gs) || throw(ArgumentError("All gamma values must be >= 0."))
+    all(g -> isfinite(g) && g >= 0.0, gs) || throw(ArgumentError("All gamma values must be finite and >= 0."))
     lbs = [max(0.0, to - g) for g in gs]
     ubs = [max(0.0, to) + g for g in gs]
     return ConfounderSensitivityResult(to, gs, lbs, ubs, max(0.0, to))
 end
 
 # -------------------------------------------------------------------------
-# 5. Anytime-Valid Sequential Prequential E-Process & Online Rewiring Monitor
+# 5. Anytime-Valid Sequential Universal-Inference E-Process & Online Rewiring Monitor
 # -------------------------------------------------------------------------
 """
     SequentialEValueResult
 
-Anytime-valid sequential test supermartingale (e-process) for predictive flow `X -> Y` using
-exact online prequential Dirichlet-multinomial predictive likelihood ratios (phase-split
-into `h` non-overlapping chains when `h > 1` so each phase is an exact martingale under `H_0`):
-- `log_e_values`: running cumulative log e-value at each time step (averaged across phases via log-mean-exp,
-  preserving the exact e-value property `E_{H_0}[e_t] <= 1` at every stopping time `t`!)
+Anytime-valid composite-null sequential e-process for predictive flow `X -> Y` using
+exact Universal-Inference profile-MLE denominators (phase-split into `h` non-overlapping
+chains with Bonferroni–Ville union combination when `h > 1`):
+- `log_e_values`: running cumulative Universal-Inference log e-value at each origin step `t`
+  (arrival index `t + h`), satisfying `P_{H_0}(∃ t: exp(log_e_values[t]) >= 1/α) <= α`
+  uniformly over the entire composite null `H_0: Y_{t+h} ⟂ X_t | Y_t`
 - `anytime_pvalues`: anytime-valid sequential `p`-values `p_t = min(1, 1 / max_{s <= t} e_s)` (Ville's inequality)
-- `first_detection_idx`: first index where `anytime_pvalues[t] <= alpha_level` (`nothing` if never crossed)
-- `rolling_log_lr`: sliding-window mean log likelihood ratio (positive = active link, negative = rewiring / decay)
+- `first_detection_idx`: first origin index `t` (corresponding to arrival `t + h`) where
+  `anytime_pvalues[t] <= alpha_level` (`nothing` if never crossed)
+- `rolling_log_lr`: sliding-window mean prequential log likelihood ratio over valid steps
+  (positive = active link, near/below zero = rewiring / decay)
 """
 struct SequentialEValueResult
     log_e_values::Vector{Float64}
@@ -805,13 +901,16 @@ end
         window::Int=52,
     ) -> SequentialEValueResult
 
-Compute an anytime-valid sequential e-process testing `H_0: Y_{t+h} ⟂ X_t | Y_t` online as
-observations arrive. At `h = 1`, the ratio of sequential prequential KT/Dirichlet predictive
-probabilities `∏ P_full(Y_{t+1} | Y_t, X_t, D_{t-1}) / P_red(Y_{t+1} | Y_t, D_{t-1})` forms
-an exact test martingale under `H_0` (`E[E_t] = 1`). At `h > 1`, partitioning into `h`
-non-overlapping phase martingales `E_t^{(r)}` and averaging `E_t = (1/h) ∑_r E_t^{(r)}`
-preserves the exact anytime-valid Ville inequality `P_{H_0}(∃ t: E_t >= 1/α) <= α` without
-composite-likelihood inflation.
+Compute an anytime-valid composite-null Universal-Inference sequential e-process testing
+`H_0: Y_{t+h} ⟂ X_t | Y_t` online as observations arrive. Within each non-overlapping thinned
+phase `r ∈ 1:h`, compares the exact prequential Dirichlet–multinomial full-model marginal
+likelihood `M_full(D_t^{(r)})` against the exact composite-null profile MLE
+`L̂_0(D_t^{(r)}) = ∏_{c,y} (n_{c,y}/n_c)^{n_{c,y}}`, so `E_t^{UI,(r)} = M_full / L̂_0` is
+pathwise dominated by the exact true-null test martingale `M_full / L_{P_0}` for every
+`P_0 ∈ H_0`. Across `h > 1` phases, combines via Bonferroni–Ville union
+`E_t = (1/h) max_r E_t^{UI,(r)}`, preserving `P_{H_0}(∃ t: E_t >= 1/α) <= α` under
+arbitrary cross-phase dependence. `first_detection_idx` reports the origin index `t`
+(corresponding to observation arrival time `t + h`).
 """
 function sequential_evalue_te(
     x::AbstractVector{<:Real},
@@ -825,7 +924,10 @@ function sequential_evalue_te(
 )
     h >= 1 || throw(ArgumentError("h must be >= 1."))
     af = Float64(dirichlet_alpha)
-    (isfinite(af) && af > 0.0) || throw(ArgumentError("dirichlet_alpha must be > 0."))
+    (isfinite(af) && af > 0.0) || throw(ArgumentError("dirichlet_alpha must be finite and > 0."))
+    al = Float64(alpha_level)
+    (isfinite(al) && 0.0 < al < 1.0) || throw(ArgumentError("alpha_level must lie strictly in (0, 1)."))
+    window >= 1 || throw(ArgumentError("window must be >= 1."))
     length(x) == length(y) || throw(DimensionMismatch("x and y must have equal length."))
 
     enc_y = encoder_y === nothing ? encoder : encoder_y
@@ -834,41 +936,58 @@ function sequential_evalue_te(
     valid_y = filter(>(0), sy)
     A_y = isempty(valid_y) ? 2 : max(2, maximum(valid_y))
 
-    # Maintain h disjoint phase martingales
-    phase_log_e = zeros(Float64, h)
-    red_counts = [Dict{Int, Vector{Float64}}() for _ in 1:h]
-    ful_counts = [Dict{Tuple{Int, Int}, Vector{Float64}}() for _ in 1:h]
+    # Maintain h disjoint phase Universal-Inference e-processes:
+    # log E_t^{UI,(r)} = log M_full(D_t^{(r)}) - log L̂_0(D_t^{(r)})
+    phase_log_m_full = zeros(Float64, h)
+    phase_log_l0_mle = zeros(Float64, h)
+    phase_log_e      = zeros(Float64, h)
+    red_prior_counts = [Dict{Int, Vector{Float64}}() for _ in 1:h]
+    red_raw_counts   = [Dict{Int, Vector{Int}}() for _ in 1:h]
+    red_raw_totals   = [Dict{Int, Int}() for _ in 1:h]
+    ful_counts       = [Dict{Tuple{Int, Int}, Vector{Float64}}() for _ in 1:h]
 
     n_steps = max(0, T - h)
     log_e_traj = zeros(Float64, n_steps)
-    step_llr   = zeros(Float64, n_steps)
+    step_llr   = fill(NaN, n_steps)
     any_p      = ones(Float64, n_steps)
 
     running_max_log_e = 0.0
     first_det = nothing
-    log_thresh = -log(Float64(alpha_level))
+    log_thresh = -log(al)
+    log_h = log(Float64(h))
 
     for t in 1:n_steps
         yt = sy[t]; xt = sx[t]; yf = sy[t + h]
         r = mod1(t, h)
         if yt > 0 && xt > 0 && yf > 0
-            c_red = get!(red_counts[r], yt) do; fill(af, A_y); end
-            c_ful = get!(ful_counts[r], (yt, xt)) do; fill(af, A_y); end
+            c_red_p = get!(red_prior_counts[r], yt) do; fill(af, A_y); end
+            c_red_n = get!(red_raw_counts[r], yt) do; zeros(Int, A_y); end
+            c_ful   = get!(ful_counts[r], (yt, xt)) do; fill(af, A_y); end
 
             # Prequential predictive probabilities BEFORE updating with yf
-            p_red = c_red[yf] / sum(c_red)
+            p_red = c_red_p[yf] / sum(c_red_p)
             p_ful = c_ful[yf] / sum(c_ful)
-            llr = log(p_ful / p_red)
-            phase_log_e[r] += llr
-            step_llr[t] = llr
+            step_llr[t] = log(p_ful / p_red)
+            phase_log_m_full[r] += log(p_ful)
+
+            # Exact O(1) incremental update of composite-null profile MLE log L̂_0(D_t^{(r)})
+            n_old = get(red_raw_totals[r], yt, 0)
+            k_old = c_red_n[yf]
+            n_new = n_old + 1
+            k_new = k_old + 1
+            d_k = k_new * log(Float64(k_new)) - (k_old > 0 ? k_old * log(Float64(k_old)) : 0.0)
+            d_n = n_new * log(Float64(n_new)) - (n_old > 0 ? n_old * log(Float64(n_old)) : 0.0)
+            phase_log_l0_mle[r] += d_k - d_n
+            phase_log_e[r] = phase_log_m_full[r] - phase_log_l0_mle[r]
 
             # Update counts
-            c_red[yf] += 1.0
+            red_raw_totals[r][yt] = n_new
+            c_red_n[yf] = k_new
+            c_red_p[yf] += 1.0
             c_ful[yf] += 1.0
         end
-        # Exact average of h phase e-values: log((1/h) ∑ exp(phase_log_e[r]))
-        m = maximum(phase_log_e)
-        cur_log_e = m + log(mean(exp.(phase_log_e .- m)))
+        # Bonferroni–Ville combination across h phases: E_t = (1/h) max_r E_t^{UI,(r)}
+        cur_log_e = maximum(phase_log_e) - log_h
         log_e_traj[t] = cur_log_e
         if cur_log_e > running_max_log_e
             running_max_log_e = cur_log_e
@@ -879,14 +998,21 @@ function sequential_evalue_te(
         end
     end
 
-    # Sliding-window mean log-LR for online rewiring diagnostics
+    # Sliding-window mean prequential log-LR over valid steps only
     roll = fill(NaN, n_steps)
     w = max(2, window)
     for t in w:n_steps
-        roll[t] = mean(@view step_llr[(t - w + 1):t])
+        s = 0.0; cnt = 0
+        @inbounds for u in (t - w + 1):t
+            v = step_llr[u]
+            if isfinite(v)
+                s += v; cnt += 1
+            end
+        end
+        cnt > 0 && (roll[t] = s / cnt)
     end
 
     final_le = isempty(log_e_traj) ? 0.0 : log_e_traj[end]
     final_p  = isempty(any_p) ? 1.0 : any_p[end]
-    return SequentialEValueResult(log_e_traj, any_p, final_le, final_p, first_det, roll, h, Float64(alpha_level), w)
+    return SequentialEValueResult(log_e_traj, any_p, final_le, final_p, first_det, roll, h, al, w)
 end

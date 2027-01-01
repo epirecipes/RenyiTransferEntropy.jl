@@ -81,6 +81,7 @@ function _inc_arimoto_grad_joint(P::Array{Float64, 3}, q::Real; base::Real = 2.0
     end
     A_red = 0.0
     g_red = zeros(Float64, C, Y)
+    zero_subgrad = qf < 1.0 ? (1e-12)^(qf - 1.0) : 0.0
     for c in 1:C
         s = 0.0
         for y in 1:Y
@@ -91,7 +92,12 @@ function _inc_arimoto_grad_joint(P::Array{Float64, 3}, q::Real; base::Real = 2.0
             A_red += nr
             for y in 1:Y
                 v = P_red[c, y]
-                g_red[c, y] = v > 0.0 ? (v / nr)^(qf - 1.0) : (qf < 1.0 ? 1e6 : 0.0)
+                g_red[c, y] = v > 0.0 ? (v / nr)^(qf - 1.0) : zero_subgrad
+            end
+        else
+            # Directional derivative of ||0 + ε e_y||_q at ε = 0^+ is identically 1.0
+            for y in 1:Y
+                g_red[c, y] = 1.0
             end
         end
     end
@@ -107,7 +113,11 @@ function _inc_arimoto_grad_joint(P::Array{Float64, 3}, q::Real; base::Real = 2.0
             A_ful += nf
             for y in 1:Y
                 v = P[c, x, y]
-                g_ful[c, x, y] = v > 0.0 ? (v / nf)^(qf - 1.0) : (qf < 1.0 ? 1e6 : 0.0)
+                g_ful[c, x, y] = v > 0.0 ? (v / nf)^(qf - 1.0) : zero_subgrad
+            end
+        else
+            for y in 1:Y
+                g_ful[c, x, y] = 1.0
             end
         end
     end
@@ -119,8 +129,11 @@ function _inc_arimoto_grad_joint(P::Array{Float64, 3}, q::Real; base::Real = 2.0
 end
 
 function _inc_aligned_tuples(sx::Vector{Int}, sy::Vector{Int}, sz::Union{Nothing, Vector{Int}}; h::Int = 1)
-    T = min(length(sx), length(sy))
-    sz !== nothing && (T = min(T, length(sz)))
+    length(sx) == length(sy) || throw(DimensionMismatch("x and y must have equal lengths (got $(length(sx)) and $(length(sy)))."))
+    if sz !== nothing
+        length(sz) == length(sx) || throw(DimensionMismatch("z must have length equal to x and y (got $(length(sz)) vs $(length(sx)))."))
+    end
+    T = length(sx)
     n_tot = max(0, T - h)
     valid = falses(n_tot)
     yp = Vector{Int}(undef, n_tot)
@@ -368,9 +381,14 @@ function ipw_arimoto_te(
     if true_propensity !== nothing
         length(true_propensity) >= n_tot || throw(DimensionMismatch("true_propensity must have length >= T - h."))
         for t in 1:n_tot
-            pi_hat[t] = clamp(Float64(true_propensity[t]), pmin, 1.0)
+            pv = Float64(true_propensity[t])
+            (isfinite(pv) && pv > 0.0 && pv <= 1.0) || throw(ArgumentError("true_propensity entries must be finite and in (0, 1]."))
+            pi_hat[t] = clamp(pv, pmin, 1.0)
         end
     else
+        if propensity_strata !== nothing
+            length(propensity_strata) >= n_tot || throw(DimensionMismatch("propensity_strata must have length >= T - h."))
+        end
         strata = propensity_strata === nothing ? c_idx : propensity_strata[1:n_tot]
         s_tot = Dict{Any, Int}()
         s_obs = Dict{Any, Int}()
@@ -386,6 +404,11 @@ function ipw_arimoto_te(
             pi_hat[t] = clamp(p_est, pmin, 1.0)
         end
     end
+
+    # Count rows with observed conditioning stratum c_t > 0 (relevant when default strata=c_idx)
+    n_c_obs = count(>(0), c_idx)
+    use_c_sub = (true_propensity === nothing && propensity_strata === nothing && n_c_obs < n_tot)
+    n_eff_ipw = use_c_sub ? max(1, n_c_obs) : n_tot
 
     # 1. Complete case
     w_cc = Float64[tup.valid[t] ? 1.0 : 0.0 for t in 1:n_tot]
@@ -407,11 +430,11 @@ function ipw_arimoto_te(
         idx_c = findall(t -> c_idx[t] == c, 1:n_tot)
         isempty(idx_c) || (pi_by_c[c] = clamp(mean(pi_hat[t] for t in idx_c), pmin, 1.0))
     end
-    bias_ipw = _inc_gmm_bias_stratum_weighted(P_ipw, pi_by_c, n_tot, qf; base = bf)
+    bias_ipw = _inc_gmm_bias_stratum_weighted(P_ipw, pi_by_c, n_eff_ipw, qf; base = bf)
     te_ipw_deb = te_ipw - bias_ipw
 
     z_crit = _norm_quantile_pure(0.5 + 0.5 * lvl)
-    L_hac = max(1, floor(Int, 4.0 * (n_tot / 100.0)^(2.0 / 9.0)))
+    L_hac = max(1, h - 1, floor(Int, 4.0 * (n_eff_ipw / 100.0)^(2.0 / 9.0)))
 
     G_ipw = _inc_arimoto_grad_joint(P_ipw, qf; base = bf)
     mean_G = sum(P_ipw[c, x, y] * G_ipw[c, x, y] for c in 1:C, x in 1:X, y in 1:Y)
@@ -421,99 +444,97 @@ function ipw_arimoto_te(
         wc > 1e-15 && (mG_by_c[c] = sum(P_ipw[c, x, y] * (G_ipw[c, x, y] - mean_G) for x in 1:X, y in 1:Y) / wc)
     end
     psi_ipw = zeros(Float64, n_tot)
-    w_scale = sw / max(1, n_tot)
+    w_scale = sw / max(1, n_eff_ipw)
+    inv_w_scale = 1.0 / max(w_scale, 1e-12)
     for t in 1:n_tot
         ct = c_idx[t]
-        raw_t = tup.valid[t] ? (w_ipw[t] / max(w_scale, 1e-12)) * (G_ipw[ct, x_idx[t], y_idx[t]] - mean_G) : 0.0
+        raw_t = tup.valid[t] ? w_ipw[t] * (G_ipw[ct, x_idx[t], y_idx[t]] - mean_G) : 0.0
         if true_propensity === nothing && propensity_strata === nothing && ct > 0
             r_over_pi = tup.valid[t] ? (1.0 / pi_hat[t]) : 0.0
-            psi_ipw[t] = raw_t - (r_over_pi - 1.0) * mG_by_c[ct]
+            psi_ipw[t] = inv_w_scale * (raw_t - (r_over_pi - 1.0) * mG_by_c[ct])
         else
-            psi_ipw[t] = raw_t
+            psi_ipw[t] = inv_w_scale * raw_t
         end
     end
-    se_ipw_hac = sqrt(_hac_long_run_var_pure(psi_ipw, L_hac) / max(1, n_tot))
+    psi_ipw_eff = use_c_sub ? Float64[psi_ipw[t] for t in 1:n_tot if c_idx[t] > 0] : psi_ipw
+    se_ipw_hac = sqrt(_hac_long_run_var_pure(psi_ipw_eff, L_hac) / max(1, length(psi_ipw_eff)))
     ci_ipw_hac = (te_ipw_deb - z_crit * se_ipw_hac, te_ipw_deb + z_crit * se_ipw_hac)
 
-    # 3. Doubly Robust RRZ AIPW (augmentation conditions strictly on MAR-observable coords)
+    # 3. True One-Step Doubly Robust RRZ AIPW (no signed-PMF clamping)
+    # Working outcome model P_mod(c, x, y) = P_all(c) * P_cc(x|c) * P_cc(y|c, x)
+    # (exact unsmoothed P_cc when n_obs == n_tot for machine-precision zero-missingness parity).
     x_has_miss = any(t -> tup.xp[t] <= 0, 1:n_tot)
     y_has_miss = any(t -> tup.yf[t] <= 0, 1:n_tot)
     c_has_miss = any(t -> c_idx[t] <= 0, 1:n_tot)
+    zero_miss = (n_obs == n_tot) && all(p -> abs(p - 1.0) <= 1e-12, pi_hat)
 
-    P_mod_y_given_cx = zeros(Float64, C, X, Y)
-    P_mod_x_given_c  = zeros(Float64, C, X)
-    P_mod_c          = zeros(Float64, C)
-    for c in 1:C
-        wc = sum(@view P_cc[c, :, :])
-        P_mod_c[c] = (wc * n_obs + 0.5) / (n_obs + 0.5 * C)
-        for x in 1:X
-            wcx = sum(@view P_cc[c, x, :])
-            P_mod_x_given_c[c, x] = (wcx * n_obs + 0.5) / (wc * n_obs + 0.5 * X)
-            for y in 1:Y
-                P_mod_y_given_cx[c, x, y] = (P_cc[c, x, y] * n_obs + 0.5 / Y) / (wcx * n_obs + 0.5)
-            end
+    if zero_miss
+        te_aipw = te_cc
+        te_aipw_deb = te_cc_deb
+        se_aipw_hac = se_ipw_hac
+        ci_aipw_hac = ci_ipw_hac
+    else
+        c_all_counts = zeros(Float64, C)
+        for t in 1:n_tot
+            c_idx[t] > 0 && (c_all_counts[c_idx[t]] += 1.0)
         end
-    end
-
-    function _aug_cell_dist!(dest::Array{Float64, 3}, ct::Int, xt::Int, yt::Int, scale::Float64)
-        if !c_has_miss && !y_has_miss && x_has_miss && ct > 0 && yt > 0
-            denom = sum(P_mod_x_given_c[ct, x] * P_mod_y_given_cx[ct, x, yt] for x in 1:X)
-            if denom > 0.0
-                for x in 1:X
-                    dest[ct, x, yt] += scale * (P_mod_x_given_c[ct, x] * P_mod_y_given_cx[ct, x, yt] / denom)
+        P_mod_c = (c_all_counts .+ 0.5) ./ (sum(c_all_counts) + 0.5 * C)
+        P_mod_x_given_c  = zeros(Float64, C, X)
+        P_mod_y_given_cx = zeros(Float64, C, X, Y)
+        P_mod = zeros(Float64, C, X, Y)
+        for c in 1:C
+            wc = sum(@view P_cc[c, :, :])
+            for x in 1:X
+                wcx = sum(@view P_cc[c, x, :])
+                P_mod_x_given_c[c, x] = (wcx * n_obs + 0.5) / (wc * n_obs + 0.5 * X)
+                for y in 1:Y
+                    P_mod_y_given_cx[c, x, y] = (P_cc[c, x, y] * n_obs + 0.5 / Y) / (wcx * n_obs + 0.5)
+                    P_mod[c, x, y] = P_mod_c[c] * P_mod_x_given_c[c, x] * P_mod_y_given_cx[c, x, y]
                 end
             end
-        elseif !c_has_miss && !x_has_miss && y_has_miss && ct > 0 && xt > 0
-            for y in 1:Y; dest[ct, xt, y] += scale * P_mod_y_given_cx[ct, xt, y]; end
-        elseif !c_has_miss && ct > 0
-            for x in 1:X, y in 1:Y
-                dest[ct, x, y] += scale * P_mod_x_given_c[ct, x] * P_mod_y_given_cx[ct, x, y]
-            end
-        else
-            for c in 1:C, x in 1:X, y in 1:Y
-                dest[c, x, y] += scale * P_mod_c[c] * P_mod_x_given_c[c, x] * P_mod_y_given_cx[c, x, y]
+        end
+
+        te_mod = _inc_arimoto_from_joint(P_mod, qf; base = bf)
+        G_mod = _inc_arimoto_grad_joint(P_mod, qf; base = bf)
+        mean_G_mod = sum(P_mod[c, x, y] * G_mod[c, x, y] for c in 1:C, x in 1:X, y in 1:Y)
+        psi_mod = G_mod .- mean_G_mod
+
+        # Per-stratum conditional expectations of zero-mean influence function psi_mod
+        # Condition on (c, y) when only x is missing, on (c, x) when only y is missing,
+        # and ALWAYS condition on c_t whenever c_t > 0 (never discarding c_t because of a single missing y!).
+        m_by_c = zeros(Float64, C)
+        for c in 1:C
+            m_by_c[c] = sum(P_mod_x_given_c[c, x] * P_mod_y_given_cx[c, x, y] * psi_mod[c, x, y] for x in 1:X, y in 1:Y)
+        end
+
+        function _aug_eval_psi(ct::Int, xt::Int, yt::Int)
+            if !c_has_miss && !y_has_miss && x_has_miss && ct > 0 && yt > 0
+                denom = sum(P_mod_x_given_c[ct, x] * P_mod_y_given_cx[ct, x, yt] for x in 1:X)
+                return denom > 0.0 ? sum((P_mod_x_given_c[ct, x] * P_mod_y_given_cx[ct, x, yt] / denom) * psi_mod[ct, x, yt] for x in 1:X) : m_by_c[ct]
+            elseif !c_has_miss && !x_has_miss && y_has_miss && ct > 0 && xt > 0
+                return sum(P_mod_y_given_cx[ct, xt, y] * psi_mod[ct, xt, y] for y in 1:Y)
+            elseif ct > 0
+                return m_by_c[ct]
+            else
+                return 0.0
             end
         end
-    end
 
-    function _aug_eval_G(G::Array{Float64, 3}, mean_G_val::Float64, ct::Int, xt::Int, yt::Int)
-        if !c_has_miss && !y_has_miss && x_has_miss && ct > 0 && yt > 0
-            denom = sum(P_mod_x_given_c[ct, x] * P_mod_y_given_cx[ct, x, yt] for x in 1:X)
-            return denom > 0.0 ? sum((P_mod_x_given_c[ct, x] * P_mod_y_given_cx[ct, x, yt] / denom) * G[ct, x, yt] for x in 1:X) : mean_G_val
-        elseif !c_has_miss && !x_has_miss && y_has_miss && ct > 0 && xt > 0
-            return sum(P_mod_y_given_cx[ct, xt, y] * G[ct, xt, y] for y in 1:Y)
-        elseif !c_has_miss && ct > 0
-            return sum(P_mod_x_given_c[ct, x] * P_mod_y_given_cx[ct, x, y] * G[ct, x, y] for x in 1:X, y in 1:Y)
-        else
-            return mean_G_val
+        psi_aipw = zeros(Float64, n_tot)
+        for t in 1:n_tot
+            r_over_pi = tup.valid[t] ? 1.0 / pi_hat[t] : 0.0
+            ct = c_idx[t]; xt = x_idx[t]; yt = y_idx[t]
+            m_t = _aug_eval_psi(ct, xt, yt)
+            obs_psi = tup.valid[t] ? psi_mod[ct, xt, yt] : 0.0
+            psi_aipw[t] = r_over_pi * (obs_psi - m_t) + m_t
         end
+        psi_aipw_eff = use_c_sub ? Float64[psi_aipw[t] for t in 1:n_tot if c_idx[t] > 0] : psi_aipw
+        te_aipw = te_mod + mean(psi_aipw_eff)
+        bias_aipw = _inc_gmm_bias_stratum_weighted(P_mod, pi_by_c, length(psi_aipw_eff), qf; base = bf)
+        te_aipw_deb = te_aipw - bias_aipw
+        se_aipw_hac = sqrt(_hac_long_run_var_pure(psi_aipw_eff, L_hac) / max(1, length(psi_aipw_eff)))
+        ci_aipw_hac = (te_aipw_deb - z_crit * se_aipw_hac, te_aipw_deb + z_crit * se_aipw_hac)
     end
-
-    P_aipw = zeros(Float64, C, X, Y)
-    for t in 1:n_tot
-        r_over_pi = tup.valid[t] ? 1.0 / pi_hat[t] : 0.0
-        tup.valid[t] && (P_aipw[c_idx[t], x_idx[t], y_idx[t]] += r_over_pi)
-        _aug_cell_dist!(P_aipw, c_idx[t], x_idx[t], y_idx[t], 1.0 - r_over_pi)
-    end
-    P_aipw .= max.(P_aipw, 0.0)
-    s_ai = sum(P_aipw)
-    s_ai > 0.0 && (P_aipw ./= s_ai)
-    te_aipw = _inc_arimoto_from_joint(P_aipw, qf; base = bf)
-    bias_aipw = _inc_gmm_bias_stratum_weighted(P_aipw, pi_by_c, n_tot, qf; base = bf)
-    te_aipw_deb = te_aipw - bias_aipw
-
-    G_ai = _inc_arimoto_grad_joint(P_aipw, qf; base = bf)
-    mean_G_ai = sum(P_aipw[c, x, y] * G_ai[c, x, y] for c in 1:C, x in 1:X, y in 1:Y)
-    psi_aipw = zeros(Float64, n_tot)
-    for t in 1:n_tot
-        r_over_pi = tup.valid[t] ? 1.0 / pi_hat[t] : 0.0
-        ct = c_idx[t]; xt = x_idx[t]; yt = y_idx[t]
-        m_t = _aug_eval_G(G_ai, mean_G_ai, ct, xt, yt)
-        obs_G = tup.valid[t] ? G_ai[ct, xt, yt] : 0.0
-        psi_aipw[t] = r_over_pi * (obs_G - m_t) + (m_t - mean_G_ai)
-    end
-    se_aipw_hac = sqrt(_hac_long_run_var_pure(psi_aipw, L_hac) / max(1, n_tot))
-    ci_aipw_hac = (te_aipw_deb - z_crit * se_aipw_hac, te_aipw_deb + z_crit * se_aipw_hac)
 
     return IPWArimotoResult(
         te_cc, te_cc_deb, te_ipw, te_ipw_deb, se_ipw_hac, ci_ipw_hac,
@@ -685,9 +706,10 @@ function _inc_impute_joint_eb(
             if oy[t] > 0
                 pr_x = haskey(q_x_draw, (oy[t], sea)) ? copy(q_x_draw[(oy[t], sea)]) : (xmarg[sea] ./ sum(xmarg[sea]))
                 if t + h <= T && oy[t + h] > 0
+                    y_fb = ymarg[sea][oy[t + h]] / sum(ymarg[sea])
                     for cand in 1:Kx
                         key = (oy[t], cand, sea)
-                        haskey(p_y_draw, key) && (pr_x[cand] *= p_y_draw[key][oy[t + h]])
+                        pr_x[cand] *= haskey(p_y_draw, key) ? p_y_draw[key][oy[t + h]] : y_fb
                     end
                 end
                 sp = sum(pr_x)
@@ -702,10 +724,17 @@ function _inc_impute_joint_eb(
             else
                 ymarg[sea] ./ sum(ymarg[sea])
             end
+            if ox[t] > 0
+                x_fb = xmarg[sea][ox[t]] / sum(xmarg[sea])
+                for cand in 1:Ky
+                    p[cand] *= haskey(q_x_draw, (cand, sea)) ? q_x_draw[(cand, sea)][ox[t]] : x_fb
+                end
+            end
             if t + h <= T && ox[t] > 0 && oy[t + h] > 0
+                y_fb = ymarg[sea][oy[t + h]] / sum(ymarg[sea])
                 for cand in 1:Ky
                     key = (cand, ox[t], sea)
-                    haskey(p_y_draw, key) && (p[cand] *= p_y_draw[key][oy[t + h]])
+                    p[cand] *= haskey(p_y_draw, key) ? p_y_draw[key][oy[t + h]] : y_fb
                 end
             end
             sp = sum(p)
@@ -766,8 +795,11 @@ function rubin_mi_arimoto_te(
     sx = encode(encoder, x)
     sy = encode(enc_y, y)
     sz = z === nothing ? nothing : encode(encoder_z, z)
-    T = min(length(sx), length(sy))
-    sz !== nothing && (T = min(T, length(sz)))
+    length(sx) == length(sy) || throw(DimensionMismatch("x and y must have equal lengths."))
+    if sz !== nothing
+        length(sz) == length(sx) || throw(DimensionMismatch("z must have length equal to x and y."))
+    end
+    T = length(sx)
     season = sz === nothing ? ones(Int, T) : [sz[t] > 0 ? sz[t] : 1 for t in 1:T]
     Kx = max(2, maximum(vcat([0], filter(>(0), sx))))
     Ky = max(2, maximum(vcat([0], filter(>(0), sy))))
@@ -799,10 +831,9 @@ function rubin_mi_arimoto_te(
     V_total = V_within + (1.0 + 1.0 / M) * B_between
     se_total = sqrt(max(V_total, 0.0))
     fmi = V_total > 0.0 ? ((1.0 + 1.0 / M) * B_between) / V_total : 0.0
-    z_norm = _norm_quantile_pure(0.5 + 0.5 * lvl)
     df_rubin = B_between > 1e-16 ? (M - 1) * (1.0 + V_within / ((1.0 + 1.0 / M) * B_between))^2 : 1e6
-    z_crit = df_rubin < 30.0 ? z_norm * (1.0 + 1.25 / max(df_rubin, 2.0)) : z_norm
-    ci = (T_bar - z_crit * se_total, T_bar + z_crit * se_total)
+    t_crit = _t_quantile_pure(0.5 + 0.5 * lvl, df_rubin)
+    ci = (T_bar - t_crit * se_total, T_bar + t_crit * se_total)
 
     return RubinMIArimotoResult(
         T_bar, se_total, sqrt(max(V_within, 0.0)), sqrt(max(B_between, 0.0)),
@@ -855,7 +886,10 @@ exact conditional independence `Y ⟂ X | C` (so `T^A_q(P_δ) = 0` for all `q > 
 Also returns the closed-form Sibson-∞ marginal-preserving bound `delta_sibson` and
 the explicit adversarial null-achieving distribution `Q_star`.
 """
-function exact_mnar_breakdown_delta(P_obs::Array{Float64, 3}; n_iter::Int = 400)
+function exact_mnar_breakdown_delta(P_obs::Array{Float64, 3}; n_iter::Int = 500)
+    n_iter >= 1 || throw(ArgumentError("n_iter must be >= 1."))
+    all(isfinite, P_obs) || throw(ArgumentError("P_obs entries must be finite."))
+    all(>=(0.0), P_obs) || throw(ArgumentError("P_obs entries must be non-negative."))
     C, X, Y = size(P_obs)
     sP = sum(P_obs)
     sP > 0.0 || throw(ArgumentError("P_obs must have strictly positive total probability mass."))
@@ -961,9 +995,10 @@ end
         base::Real=2.0,
     ) -> ManskiMissingnessResult
 
-Compute sharp nonparametric MNAR partial-identification bounds `[T_min(δ), T_max(δ)]`
-via Frank–Wolfe optimization driven by the exact Arimoto influence-function gradient
-`∇_Q T^A_q(P_δ) = δ ψ_q(P_δ)`, together with the exact universal breakdown fraction `δ*`.
+Compute numerical nonparametric MNAR credal-ball bounds `[T_min(δ), T_max(δ)]` over
+the observed discrete support via Frank–Wolfe optimization driven by the exact Arimoto
+influence-function gradient `∇_Q T^A_q(P_δ) = δ ψ_q(P_δ)`, together with the exact
+universal order-independent breakdown fraction `δ*` (`T_min(δ) = 0` for all `δ >= δ*`).
 """
 function manski_missingness_bounds(
     x::AbstractVector,
@@ -1070,6 +1105,13 @@ function manski_missingness_bounds(
 
     lb = [_opt_bound(d, :min) for d in dgrid]
     ub = [_opt_bound(d, :max) for d in dgrid]
+    # Enforce exact nested-ball monotonicity across delta_grid
+    ord = sortperm(dgrid)
+    for idx in 2:length(ord)
+        i_prev = ord[idx - 1]; i_cur = ord[idx]
+        lb[i_cur] = min(lb[i_cur], lb[i_prev])
+        ub[i_cur] = max(ub[i_cur], ub[i_prev])
+    end
     idx_obs = findfirst(d -> abs(d - delta_obs) < 1e-12, dgrid)
     lb_obs = idx_obs === nothing ? _opt_bound(delta_obs, :min) : lb[idx_obs]
     ub_obs = idx_obs === nothing ? _opt_bound(delta_obs, :max) : ub[idx_obs]
@@ -1155,10 +1197,12 @@ function overlap_shrinkage_arimoto_te(
     base::Real = 2.0,
 )
     qf = Float64(q); bf = Float64(base); lvl = Float64(level)
+    af = Float64(alpha); jd = Float64(jsd_decay)
     (isfinite(qf) && qf > 0.0) || throw(ArgumentError("q must be finite and > 0."))
     (isfinite(bf) && bf > 1.0) || throw(ArgumentError("base must be finite and > 1."))
     (0.0 < lvl < 1.0) || throw(ArgumentError("level must lie strictly in (0, 1)."))
-    alpha > 0.0 || throw(ArgumentError("alpha must be > 0."))
+    (isfinite(af) && af > 0.0) || throw(ArgumentError("alpha must be finite and > 0."))
+    (isfinite(jd) && jd >= 0.0) || throw(ArgumentError("jsd_decay must be finite and >= 0."))
     n_draws >= 20 || throw(ArgumentError("n_draws must be >= 20."))
     h >= 1 || throw(ArgumentError("h must be >= 1."))
 
@@ -1201,24 +1245,39 @@ function overlap_shrinkage_arimoto_te(
         end
     end
     ov_cy = dropdims(sum(ov_cxy; dims = 2); dims = 2)
+    if n_ov < 5
+        return OverlapShrinkageResult(
+            NaN, NaN, (NaN, NaN), NaN, (NaN, NaN), NaN, (NaN, NaN),
+            NaN, NaN, n_ov, n_long, qf, h, lvl, bf,
+        )
+    end
+    nonov_cy = long_cy .- ov_cy
+    n_nonov = n_long - n_ov
 
-    jsd = 0.0
+    # Bias-adjusted Jensen–Shannon divergence between overlap and disjoint non-overlap target laws
+    jsd_raw = 0.0
+    jsd_null_bias = 0.0
     p_long_cond = zeros(Float64, C, Y)
     p_ov_cond   = zeros(Float64, C, Y)
     for c in 1:C
         nl = sum(@view long_cy[c, :])
         no = sum(@view ov_cy[c, :])
+        nno = sum(@view nonov_cy[c, :])
         p_long_cond[c, :] .= (nl > 0 ? long_cy[c, :] ./ nl : fill(1.0 / Y, Y))
         p_ov_cond[c, :]   .= (no > 0 ? ov_cy[c, :] ./ no   : p_long_cond[c, :])
-        if no > 0 && nl > 0
-            w = no / max(1, n_ov)
-            m = 0.5 .* (p_ov_cond[c, :] .+ p_long_cond[c, :])
+        if no > 0 && nno > 0
+            p_nonov_c = nonov_cy[c, :] ./ nno
+            w = no / n_ov
+            m = 0.5 .* (p_ov_cond[c, :] .+ p_nonov_c)
             kl1 = sum(p_ov_cond[c, y] > 0 ? p_ov_cond[c, y] * log2(p_ov_cond[c, y] / m[y]) : 0.0 for y in 1:Y)
-            kl2 = sum(p_long_cond[c, y] > 0 ? p_long_cond[c, y] * log2(p_long_cond[c, y] / m[y]) : 0.0 for y in 1:Y)
-            jsd += w * 0.5 * (kl1 + kl2)
+            kl2 = sum(p_nonov_c[y] > 0 ? p_nonov_c[y] * log2(p_nonov_c[y] / m[y]) : 0.0 for y in 1:Y)
+            jsd_raw += w * 0.5 * (kl1 + kl2)
+            k_act = max(1, count(y -> long_cy[c, y] > 0.0, 1:Y))
+            jsd_null_bias += w * ((k_act - 1.0) / (8.0 * log(2.0))) * (1.0 / no + 1.0 / nno)
         end
     end
-    lambda_long = exp(-Float64(jsd_decay) * jsd)
+    jsd = n_nonov > 0 ? max(0.0, jsd_raw - jsd_null_bias) : 0.0
+    lambda_long = exp(-jd * jsd)
     p_prior_center = lambda_long .* p_long_cond .+ (1.0 - lambda_long) .* p_ov_cond
 
     draws_ss = Vector{Float64}(undef, n_draws)
@@ -1230,7 +1289,7 @@ function overlap_shrinkage_arimoto_te(
         for c in 1:C
             wx = _inc_rand_dir(rng, vec(ov_cx[c, :]) .+ 0.5)
             for x in 1:X
-                py = _inc_rand_dir(rng, vec(ov_cxy[c, x, :]) .+ Float64(alpha) .* vec(p_prior_center[c, :]))
+                py = _inc_rand_dir(rng, vec(ov_cxy[c, x, :]) .+ af .* vec(p_prior_center[c, :]))
                 for y in 1:Y
                     P_draw[c, x, y] = wc[c] * wx[x] * py[y]
                 end
@@ -1238,10 +1297,9 @@ function overlap_shrinkage_arimoto_te(
         end
         draws_ss[d] = _inc_arimoto_from_joint(P_draw, qf; base = bf)
     end
-    sort!(draws_ss)
     tail = 0.5 * (1.0 - lvl)
-    lo = draws_ss[max(1, round(Int, tail * n_draws))]
-    hi = draws_ss[min(n_draws, round(Int, (1.0 - tail) * n_draws))]
+    lo = quantile(draws_ss, tail)
+    hi = quantile(draws_ss, 1.0 - tail)
 
     return OverlapShrinkageResult(
         r_ov.te_debiased, r_ov.se_hac, r_ov.ci_wald_hac,
@@ -1332,6 +1390,8 @@ function clock_window_arimoto_te(
     agg in (:mean, :max, :last) || throw(ArgumentError("agg must be :mean, :max, or :last."))
     length(tx) == length(x) || throw(DimensionMismatch("tx and x must have equal lengths."))
     length(ty) == length(y) || throw(DimensionMismatch("ty and y must have equal lengths."))
+    all(t -> isfinite(Float64(t)), tx) || throw(ArgumentError("All tx timestamps must be finite."))
+    all(t -> isfinite(Float64(t)), ty) || throw(ArgumentError("All ty timestamps must be finite."))
 
     enc_y = encoder_y === nothing ? encoder : encoder_y
     px = sortperm(tx); py = sortperm(ty)
@@ -1358,7 +1418,10 @@ function clock_window_arimoto_te(
         end
         best_j == 0 && continue
 
-        while k_lo <= nx && tx_s[k_lo] < ti - Float64(window_x) - 1e-12
+        # Half-open trailing window (ti - window_x, ti] (or exact match when window_x == 0)
+        # prevents double-counting endpoints on aligned periodic grids.
+        win_lo = Float64(window_x) > 0.0 ? (ti - Float64(window_x) + 1e-12) : (ti - 1e-12)
+        while k_lo <= nx && tx_s[k_lo] < win_lo
             k_lo += 1
         end
         x_win = Float64[]
@@ -1503,9 +1566,12 @@ function bridge_nonoverlap_bounds(
         K_zy[z, :] .= s > 0 ? C_zy[z, :] ./ s : fill(1.0 / Ky, Ky)
     end
 
+    # Dobrushin total-variation contraction η_TV(K_{Z -> Y}) strictly over observed Z rows
+    active_z = [z for z in 1:Kz if sum(@view C_zy[z, :]) > 0.0]
     eta_tv = 0.0
-    for x1 in 1:Kx, x2 in (x1 + 1):Kx
-        tv = 0.5 * sum(abs(K_xz[x1, z] - K_xz[x2, z]) for z in 1:Kz)
+    for i in 1:length(active_z), j in (i + 1):length(active_z)
+        z1 = active_z[i]; z2 = active_z[j]
+        tv = 0.5 * sum(abs(K_zy[z1, y] - K_zy[z2, y]) for y in 1:Ky)
         eta_tv = max(eta_tv, tv)
     end
 
@@ -1517,33 +1583,50 @@ function bridge_nonoverlap_bounds(
     te_mediated = _inc_arimoto_from_joint(P_med, qf; base = bf)
 
     P_xz_3 = reshape(Diagonal(P_x) * K_xz, 1, Kx, Kz)
+    P_z_ep1 = vec(sum(Diagonal(P_x) * K_xz; dims = 1))
+    P_z_ep1 ./= max(sum(P_z_ep1), 1e-12)
+    P_zy_ep1_3 = reshape(Diagonal(P_z_ep1) * K_zy, 1, Kz, Ky)
     P_z_ep2 = [sum(@view C_zy[z, :]) for z in 1:Kz]; P_z_ep2 ./= max(sum(P_z_ep2), 1e-12)
-    P_zy_3 = reshape(Diagonal(P_z_ep2) * K_zy, 1, Kz, Ky)
-    mi_xz = _inc_arimoto_from_joint(P_xz_3, qf; base = bf)
-    mi_zy = _inc_arimoto_from_joint(P_zy_3, qf; base = bf)
-    dpi_ceiling = min(mi_xz, mi_zy)
-    sdpi_shannon_bound = eta_tv * _inc_arimoto_from_joint(P_zy_3, 1.0; base = bf)
+    P_zy_ep2_3 = reshape(Diagonal(P_z_ep2) * K_zy, 1, Kz, Ky)
 
-    # Non-Markov Fréchet–Hoeffding co-monotone upper bound within each Z stratum
-    P_xz_norm = C_xz ./ max(sum(C_xz), 1e-12)
-    P_z_joint = [sum(@view P_xz_norm[:, z]) for z in 1:Kz]
-    P_frechet_hi = zeros(Float64, 1, Kx, Ky)
-    for z in 1:Kz
-        wz = P_z_joint[z]
-        wz <= 1e-15 && continue
-        px_gz = vec(P_xz_norm[:, z]) ./ wz
-        py_gz = vec(K_zy[z, :])
-        rem_x = copy(px_gz); rem_y = copy(py_gz)
-        ix = 1; iy = 1
-        while ix <= Kx && iy <= Ky
-            flow = min(rem_x[ix], rem_y[iy])
-            P_frechet_hi[1, ix, iy] += wz * flow
-            rem_x[ix] -= flow; rem_y[iy] -= flow
-            rem_x[ix] <= 1e-15 && (ix += 1)
-            rem_y[iy] <= 1e-15 && (iy += 1)
+    mi_xz = _inc_arimoto_from_joint(P_xz_3, qf; base = bf)
+    mi_zy = _inc_arimoto_from_joint(P_zy_ep2_3, qf; base = bf)
+    mi_zy_at_p1 = _inc_arimoto_from_joint(P_zy_ep1_3, qf; base = bf)
+
+    # Exact Data Processing Inequality ceiling along X - Z - Y:
+    # For q != 1, Arimoto MI is monotone in the conditioning variable (I_q(X->Y) <= I_q(Z->Y)|_{P_{Z,1}}),
+    # whereas target-variable monotonicity (<= I_q(X->Z)) holds generally only at q = 1.
+    dpi_ceiling = abs(qf - 1.0) < 1e-10 ? min(mi_xz, mi_zy_at_p1) : mi_zy_at_p1
+
+    # Exact Dobrushin SDPI bound for Shannon MI: I_1(X; Y) <= η_TV(K_{Z -> Y}) * I_1(X; Z)
+    mi_xz_shannon = _inc_arimoto_from_joint(P_xz_3, 1.0; base = bf)
+    sdpi_shannon_bound = eta_tv * mi_xz_shannon
+
+    # Certified non-Markov partial-identification upper bound over ALL couplings P(X, Z, Y)
+    # consistent with P_1(X, Z) and K_{Z -> Y}:
+    inv_lb = 1.0 / log(bf)
+    P_y_ep1 = vec(transpose(P_z_ep1) * K_zy)
+    P_y_ep1 ./= max(sum(P_y_ep1), 1e-12)
+    frechet_upper = if abs(qf - 1.0) < 1e-10
+        h_x = -sum(p > 0 ? p * log(p) : 0.0 for p in P_x) * inv_lb
+        h_y = -sum(p > 0 ? p * log(p) : 0.0 for p in P_y_ep1) * inv_lb
+        P_xz_norm = C_xz ./ max(sum(C_xz), 1e-12)
+        cond_cap = 0.0
+        for z in 1:Kz
+            wz = P_z_ep1[z]
+            wz <= 1e-15 && continue
+            px_gz = vec(P_xz_norm[:, z]) ./ max(sum(@view P_xz_norm[:, z]), 1e-15)
+            py_gz = vec(K_zy[z, :])
+            hx_z = -sum(p > 0 ? p * log(p) : 0.0 for p in px_gz) * inv_lb
+            hy_z = -sum(p > 0 ? p * log(p) : 0.0 for p in py_gz) * inv_lb
+            cond_cap += wz * min(hx_z, hy_z)
         end
+        min(h_x, h_y, mi_xz_shannon + cond_cap)
+    else
+        # For q != 1, I^A_q(X -> Y) = H^A_q(Y) - H^A_q(Y|X) <= H^A_q(Y) under P_{Y,1} = P_{Z,1} K_{Z->Y}
+        s_q = sum(p > 0 ? p^qf : 0.0 for p in P_y_ep1)
+        s_q > 0.0 ? (1.0 / (1.0 - qf)) * log(s_q) * inv_lb : 0.0
     end
-    frechet_upper = _inc_arimoto_from_joint(P_frechet_hi, qf; base = bf)
 
     return BridgeNonOverlapResult(
         r_xz.te_debiased, r_zy.te_debiased, mi_xz, mi_zy, eta_tv,

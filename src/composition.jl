@@ -128,6 +128,9 @@ function _align_multi_source_columns(
     m::Int = 1,
     τz::Int = 1,
 )
+    (h >= 1 && k >= 1 && l >= 1 && m >= 1) || throw(ArgumentError("h, k, l, m must all be >= 1."))
+    target_lag >= 0 || throw(ArgumentError("target_lag must be >= 0."))
+    (τx >= 1 && τy >= 1 && τz >= 1) || throw(ArgumentError("τx, τy, τz must all be >= 1."))
     n = length(sy)
     isempty(sxs) && throw(ArgumentError("At least one source series must be provided."))
     for sx in sxs
@@ -319,6 +322,8 @@ function blackwell_garbling_ratio(
     base::Real = 2.0,
 )
     qf = Float64(q); bf = Float64(base)
+    (isfinite(qf) && qf > 0.0) || throw(ArgumentError("q must be finite and > 0."))
+    (isfinite(bf) && bf > 1.0) || throw(ArgumentError("base must be finite and > 1."))
     enc_y = encoder_y === nothing ? encoder : encoder_y
     enc_g = encoder_garbled === nothing ? encoder : encoder_garbled
     sx = encode(encoder, x)
@@ -340,7 +345,7 @@ function blackwell_garbling_ratio(
     te_garb = H0 - arimoto_conditional_entropy(pmf_g, qf; weights = w_g, base = bf)
     ratio = te_orig > 1e-12 ? (te_garb / te_orig) : (te_garb <= 1e-12 ? 0.0 : Inf)
     loss = te_orig - te_garb
-    ok = te_garb <= te_orig + 1e-10
+    ok = te_garb <= te_orig + 1e-9 * max(1.0, te_orig)
     return BlackwellGarblingResult(te_orig, te_garb, ratio, loss, ok, qf, h, neff, bf)
 end
 
@@ -352,8 +357,12 @@ end
         z=nothing, q::Real=1.0, h::Int=1, rng::AbstractRNG=Random.default_rng(), kwargs...
     ) -> BlackwellGarblingResult
 
-Apply an explicit discrete row-stochastic Markov garbling kernel `K` (`K[a, b] = P(X̃ = b | X = a)`)
-to encoded source states `sx` and evaluate the resulting Arimoto–Rényi contraction ratio.
+Push the empirical joint distribution `P(C, X, Y)` deterministically through the discrete
+row-stochastic Markov garbling kernel `K` (`K[a, b] = P(X̃ = b | X = a)`), forming the exact
+garbled joint law `P̃(C, X̃, Y) = ∑_x P(C, x, Y) K(x, X̃)` (or the `l`-fold memoryless product
+kernel when `l > 1`), guaranteeing exact Blackwell data-processing contraction
+`T^A_q(X̃ -> Y | C) <= T^A_q(X -> Y | C)` for all `q > 0`. (`rng` is accepted for API
+compatibility and unused.)
 """
 function blackwell_garbling_ratio(
     x::AbstractVector{<:Real},
@@ -375,43 +384,99 @@ function blackwell_garbling_ratio(
     base::Real = 2.0,
     rng::AbstractRNG = Random.default_rng(),
 )
-    sx = encode(encoder, x)
+    qf = Float64(q); bf = Float64(base)
+    (isfinite(qf) && qf > 0.0) || throw(ArgumentError("q must be finite and > 0."))
+    (isfinite(bf) && bf > 1.0) || throw(ArgumentError("base must be finite and > 1."))
     nrows, ncols = size(K)
     (nrows >= 1 && ncols >= 1) || throw(ArgumentError("Garbling kernel K must be non-empty."))
-    cdf = Matrix{Float64}(undef, nrows, ncols)
+    Kf = Matrix{Float64}(undef, nrows, ncols)
     for i in 1:nrows
         rs = 0.0
         for j in 1:ncols
             v = Float64(K[i, j])
             (isfinite(v) && v >= 0.0) || throw(ArgumentError("Kernel entries must be finite and non-negative."))
+            Kf[i, j] = v
             rs += v
-            cdf[i, j] = rs
         end
         abs(rs - 1.0) <= 1e-8 || throw(ArgumentError("Row $i of garbling kernel K must sum to 1 (got $rs)."))
-        cdf[i, :] ./= rs
+        Kf[i, :] ./= rs
     end
-    sg = similar(sx)
-    for t in eachindex(sx)
-        s = sx[t]
-        if s <= 0
-            sg[t] = 0
-        else
-            s <= nrows || throw(ArgumentError("Encoded state $s exceeds kernel rows ($nrows)."))
-            u = rand(rng)
-            out = ncols
-            for j in 1:ncols
-                if u <= cdf[s, j]; out = j; break; end
+
+    enc_y = encoder_y === nothing ? encoder : encoder_y
+    sx = encode(encoder, x)
+    sy = encode(enc_y, y)
+    sz = z === nothing ? nothing : encode(encoder_z, z)
+    yfut, base_cols, src_cols = _align_multi_source_columns([sx], sy; k, l, h, target_lag, τx, τy, sz, m, τz)
+    neff = length(yfut)
+    if neff == 0
+        return BlackwellGarblingResult(NaN, NaN, NaN, NaN, false, qf, h, 0, bf)
+    end
+    ncols^l <= 4096 || throw(ArgumentError("Product kernel output cardinality ncols^l = $(ncols^l) exceeds 4096."))
+
+    # Exact empirical H0 and H_orig
+    pmf0, w0, _ = _empirical_cond_pmf(yfut, base_cols, nothing)
+    H0 = arimoto_conditional_entropy(pmf0, qf; weights = w0, base = bf)
+    pmf_x, w_x, _ = _empirical_cond_pmf(yfut, vcat(base_cols, src_cols[1]), nothing)
+    te_orig = H0 - arimoto_conditional_entropy(pmf_x, qf; weights = w_x, base = bf)
+
+    # Push exact empirical joint P(c, x, y) through K (or K^{⊗l} for l > 1)
+    ys_u = sort(unique(yfut))
+    K_y = length(ys_u)
+    y_map = Dict(yv => idx for (idx, yv) in enumerate(ys_u))
+    nc = length(base_cols)
+    xcols = src_cols[1]
+
+    # Map c_key -> Dict{x_tuple -> counts[1:K_y]}
+    c_orig = Dict{Vector{Int}, Dict{Vector{Int}, Vector{Float64}}}()
+    cbuf = Vector{Int}(undef, nc); xbuf = Vector{Int}(undef, l)
+    for i in 1:neff
+        @inbounds for j in 1:nc; cbuf[j] = base_cols[j][i]; end
+        @inbounds for j in 1:l
+            xj = xcols[j][i]
+            (1 <= xj <= nrows) || throw(ArgumentError("Encoded state $xj exceeds kernel rows ($nrows)."))
+            xbuf[j] = xj
+        end
+        dx = get!(c_orig, copy(cbuf)) do; Dict{Vector{Int}, Vector{Float64}}(); end
+        vy = get!(dx, copy(xbuf)) do; zeros(Float64, K_y); end
+        vy[y_map[yfut[i]]] += 1.0 / neff
+    end
+
+    # Accumulate exact garbled conditional PMF rows and weights
+    garb_rows = Vector{Float64}[]
+    garb_w = Float64[]
+    out_tuples = [collect(Tuple(ci)) for ci in CartesianIndices(ntuple(_ -> ncols, l))]
+    for (_, dx) in c_orig
+        for xt_out in out_tuples
+            p_row = zeros(Float64, K_y)
+            for (xt_in, vy) in dx
+                kprod = 1.0
+                @inbounds for j in 1:l
+                    kprod *= Kf[xt_in[j], xt_out[j]]
+                end
+                kprod <= 0.0 && continue
+                @inbounds for iy in 1:K_y
+                    p_row[iy] += vy[iy] * kprod
+                end
             end
-            sg[t] = out
+            w_row = sum(p_row)
+            if w_row > 1e-15
+                p_row ./= w_row
+                push!(garb_rows, p_row)
+                push!(garb_w, w_row)
+            end
         end
     end
-    return blackwell_garbling_ratio(
-        sx, y, sg;
-        z = z, q = q, k = k, l = l, m = m, h = h, target_lag = target_lag, τx = τx, τy = τy, τz = τz,
-        encoder = PreEncoded(), encoder_garbled = PreEncoded(),
-        encoder_y = encoder_y === nothing ? encoder : encoder_y,
-        encoder_z = encoder_z, base = base,
-    )
+    n_rows = length(garb_rows)
+    pmf_g = Matrix{Float64}(undef, n_rows, K_y)
+    for i in 1:n_rows
+        pmf_g[i, :] .= garb_rows[i]
+    end
+    H_garb = arimoto_conditional_entropy(pmf_g, qf; weights = garb_w, base = bf)
+    te_garb = max(0.0, H0 - H_garb)
+    ratio = te_orig > 1e-12 ? (te_garb / te_orig) : (te_garb <= 1e-12 ? 0.0 : Inf)
+    loss = te_orig - te_garb
+    ok = te_garb <= te_orig + 1e-9 * max(1.0, te_orig)
+    return BlackwellGarblingResult(te_orig, te_garb, ratio, loss, ok, qf, h, neff, bf)
 end
 
 # -------------------------------------------------------------------------
@@ -425,7 +490,7 @@ Aggregate a time series into strictly non-overlapping disjoint blocks of width `
 Evaluating 1-block-lag transfer entropy on disjoint blocks automatically satisfies the
 zero-overlap condition `w <= h`.
 """
-function coarse_grain_blocks(v::AbstractVector{<:Real}, block_w::Int; agg::Symbol = :sum)
+function coarse_grain_blocks(v::AbstractVector{<:Union{Missing, Real}}, block_w::Int; agg::Symbol = :sum)
     block_w >= 1 || throw(ArgumentError("block_w must be >= 1 (got $block_w)."))
     (agg == :sum || agg == :mean) || throw(ArgumentError("agg must be :sum or :mean."))
     nb = div(length(v), block_w)
@@ -433,7 +498,11 @@ function coarse_grain_blocks(v::AbstractVector{<:Real}, block_w::Int; agg::Symbo
     @inbounds for b in 1:nb
         s = 0.0; ok = true
         for t in ((b - 1) * block_w + 1):(b * block_w)
-            val = Float64(v[t])
+            raw = v[t]
+            if raw === missing
+                ok = false; break
+            end
+            val = Float64(raw)
             if isfinite(val); s += val; else; ok = false; break; end
         end
         if ok
@@ -443,7 +512,9 @@ function coarse_grain_blocks(v::AbstractVector{<:Real}, block_w::Int; agg::Symbo
     return out
 end
 
-function coarse_grain_blocks(Y::AbstractMatrix{<:Real}, block_w::Int; agg::Symbol = :sum)
+function coarse_grain_blocks(Y::AbstractMatrix{<:Union{Missing, Real}}, block_w::Int; agg::Symbol = :sum)
+    block_w >= 1 || throw(ArgumentError("block_w must be >= 1 (got $block_w)."))
+    (agg == :sum || agg == :mean) || throw(ArgumentError("agg must be :sum or :mean."))
     nb = div(size(Y, 1), block_w)
     M = size(Y, 2)
     out = fill(NaN, nb, M)
@@ -482,8 +553,8 @@ surrogates. Tracks zero-inflation and excess kurtosis alongside effective TE to 
 tail-to-bulk dominance crossovers across temporal scales.
 """
 function coarse_grain_spectrum(
-    x::AbstractVector{<:Real},
-    y::AbstractVector{<:Real};
+    x::AbstractVector{<:Union{Missing, Real}},
+    y::AbstractVector{<:Union{Missing, Real}};
     deltas::AbstractVector{Int} = [1, 2, 4, 13],
     qs::AbstractVector{<:Real} = [0.5, 1.0, 2.0],
     period::Int = 52,
@@ -494,6 +565,11 @@ function coarse_grain_spectrum(
     rng::AbstractRNG = Random.default_rng(),
 )
     length(x) == length(y) || throw(DimensionMismatch("x and y must have equal length."))
+    all(>=(1), deltas) || throw(ArgumentError("All deltas must be >= 1."))
+    period >= 1 || throw(ArgumentError("period must be >= 1."))
+    all(qv -> isfinite(Float64(qv)) && Float64(qv) > 0.0, qs) || throw(ArgumentError("All qs must be finite and > 0."))
+    nboot >= 0 || throw(ArgumentError("nboot must be >= 0."))
+    (isfinite(Float64(base)) && Float64(base) > 1.0) || throw(ArgumentError("base must be finite and > 1."))
     rows = CoarseGrainScaleRow[]
     for Δ in deltas
         xc = coarse_grain_blocks(x, Δ; agg = agg)
@@ -595,8 +671,10 @@ non-negative **redundancy** `R`, **unique informations** `U_1, U_2`, and **syner
 satisfying `I_1 = R + U_1`, `I_2 = R + U_2`, and `I_12 = R + U_1 + U_2 + S`. Uses the exact
 per-stratum Arimoto norm bound (minimum expected norm across `X_1, X_2` for `q > 1`, maximum
 for `0 < q < 1`, and maximum conditional entropy for `q = 1`), guaranteeing `R, U_1, U_2 >= 0`
-for all `q > 0`. At `q = 2`, this corresponds directly to bounded spherical proper-score
-Bayes-risk decomposition.
+for all `q > 0`. Synergy `S` is unconditionally non-negative for `0 < q <= 1` (and on
+single-stratum laws for all `q > 0`), whereas for `q > 1` on heterogeneous multi-stratum
+mixtures `S` can occasionally be negative because of the concave `q/(1-q) log` outer transform.
+At `q = 2`, this corresponds directly to bounded spherical proper-score Bayes-risk decomposition.
 """
 function arimoto_pid(
     x1::AbstractVector{<:Real},
@@ -668,4 +746,13 @@ function arimoto_pid(
     return ArimotoPIDResult(I1, I2, I12, R, U1, U2, S, min(I1, I2), qf, h, neff, bf)
 end
 
-const arimoto_pid_order2 = (args...; kwargs...) -> arimoto_pid(args...; q = 2.0, kwargs...)
+"""
+    arimoto_pid_order2(x1, x2, y; kwargs...) -> ArimotoPIDResult
+
+Convenience wrapper for `arimoto_pid(x1, x2, y; q = 2.0, kwargs...)` (order-2 spherical
+proper-score Bayes-risk Partial Information Decomposition). Rejects overriding `q`.
+"""
+function arimoto_pid_order2(x1::AbstractVector{<:Real}, x2::AbstractVector{<:Real}, y::AbstractVector{<:Real}; kwargs...)
+    haskey(kwargs, :q) && throw(ArgumentError("arimoto_pid_order2 fixes q = 2.0; call arimoto_pid for general q."))
+    return arimoto_pid(x1, x2, y; q = 2.0, kwargs...)
+end

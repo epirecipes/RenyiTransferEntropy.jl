@@ -57,10 +57,19 @@
         @test abs(mean(ipw_errs)) < 0.025
         @test abs(mean(aipw_errs)) < 0.025
 
+        # Single missing y observation must NOT collapse AIPW conditioning on observed c_t
+        xr1, yr1, _ = _sim_surge_mar(1500, rng)
+        xg1 = Union{Missing, Int}[rand(rng) <= pi_by_y[yr1[t]] ? xr1[t] : missing for t in 1:1500]
+        yg1 = Union{Missing, Int}[t == 50 ? missing : yr1[t] for t in 1:1500]
+        r_one_ymiss = ipw_arimoto_te(xg1, yg1; q = 2.0, h = 1, encoder = PreEncoded())
+        @test abs(r_one_ymiss.te_aipw_debiased - true_q2) < abs(r_one_ymiss.te_cc_debiased - true_q2)
+
         # Input validation
         @test_throws ArgumentError ipw_arimoto_te(x, y; q = 0.0, encoder = PreEncoded())
         @test_throws ArgumentError ipw_arimoto_te(x, y; pi_min = 1.2, encoder = PreEncoded())
+        @test_throws ArgumentError ipw_arimoto_te(x, y; true_propensity = fill(NaN, length(x)), encoder = PreEncoded())
         @test_throws DimensionMismatch ipw_arimoto_te(x, y; true_propensity = [0.5, 0.5], encoder = PreEncoded())
+        @test_throws DimensionMismatch ipw_arimoto_te(x[1:100], y; encoder = PreEncoded())
     end
 
     @testset "2. Per-Stratum EB-Shrunk Joint MI + Rubin's Rules" begin
@@ -135,6 +144,12 @@
         @test 0.0 < ov.lambda_long <= 1.0
         @test ov.ci_dir_ss[1] <= ov.te_dir_ss_mean <= ov.ci_dir_ss[2]
         @test ov.te_dir_ss_mean > 0.05
+
+        # Guarded behavior on zero/insufficient overlap
+        x_none = Union{Missing, Int}[missing for _ in 1:100]
+        ov_none = overlap_shrinkage_arimoto_te(x_none, y[1:100]; encoder = PreEncoded())
+        @test ov_none.n_overlap == 0 && isnan(ov_none.te_dir_ss_mean)
+        @test_throws ArgumentError overlap_shrinkage_arimoto_te(x_short, y; jsd_decay = -1.0, encoder = PreEncoded())
     end
 
     @testset "5. Asynchronous / Irregular Cadence Trailing-Window TE" begin
@@ -160,6 +175,7 @@
         @test fwd.te_debiased > rev.te_debiased * 3.0
         @test fwd.ci_hac[1] > 0.0
         @test_throws ArgumentError clock_window_arimoto_te(tx, x_irr, ty, y_wk; agg = :median)
+        @test_throws ArgumentError clock_window_arimoto_te([NaN, 1.0], [1.0, 2.0], [1.0, 2.0], [1.0, 2.0])
     end
 
     @testset "6. Zero Direct Overlap via Shared Bridge Z" begin
@@ -181,6 +197,21 @@
         @test isapprox(br.markov_mediated_mi, true_mi; atol = 0.08)
         @test br.nonmarkov_frechet_lower == 0.0
         @test_throws DimensionMismatch bridge_nonoverlap_bounds(xs[1:50], zs[1:40], zs[1:40], ys[1:40]; encoder = PreEncoded())
+
+        # Asymmetric bridge with epoch-1 != epoch-2 P_Z and non-uniform channels across q = 0.5, 1.0, 2.0:
+        # verifies exact DPI directionality, Dobrushin SDPI, and certified non-Markov upper bound
+        x_a = repeat([1, 1, 2, 2], 40)
+        z_a1 = repeat([1, 2, 3, 3], 40)
+        z_a2 = vcat(repeat([1], 80), repeat([2], 40), repeat([3], 40))
+        y_a2 = vcat(repeat([1, 2], 40), repeat([2], 40), repeat([1], 40))
+        for qv in (0.5, 1.0, 2.0)
+            bra = bridge_nonoverlap_bounds(x_a, z_a1, z_a2, y_a2; q = qv, h1 = 1, h2 = 1, encoder = PreEncoded())
+            @test bra.markov_mediated_mi <= bra.markov_dpi_ceiling + 1e-10
+            @test bra.markov_dpi_ceiling <= bra.nonmarkov_frechet_upper + 1e-10
+            if qv == 1.0
+                @test bra.markov_mediated_mi <= bra.sdpi_shannon_bound + 1e-10
+            end
+        end
     end
 
     @testset "7. Show Methods Smoke Test" begin

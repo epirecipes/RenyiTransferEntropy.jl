@@ -45,12 +45,17 @@
             @test 0.0 < bg.contraction_ratio < 1.0
             @test bg.information_loss > 0.05
         end
-        # Stochastic Markov kernel garbling (symmetric 4-state noise)
+        # Stochastic Markov kernel garbling (symmetric 4-state noise) — exact deterministic push-forward
         K = fill(0.10, 4, 4)
         for i in 1:4; K[i, i] = 0.70; end
         bg_k = blackwell_garbling_ratio(x, y, K; q = 2.0, h = 1, encoder = PreEncoded(), rng = MersenneTwister(5))
+        bg_k2 = blackwell_garbling_ratio(x, y, K; q = 2.0, h = 1, encoder = PreEncoded(), rng = MersenneTwister(99))
         @test bg_k.monotone_ok
         @test 0.0 < bg_k.contraction_ratio < 1.0
+        @test bg_k.te_garbled == bg_k2.te_garbled
+        # Exact contraction holds deterministically even on tiny n = 20 samples
+        bg_small = blackwell_garbling_ratio(x[1:20], y[1:20], K; q = 2.0, h = 1, encoder = PreEncoded())
+        @test bg_small.monotone_ok
     end
 
     @testset "3. Disjoint Temporal Coarse-Graining & Spectrum" begin
@@ -61,6 +66,9 @@
         @test Yc[2, 1] == 7.0 && isnan(Yc[2, 2])
         Ym = coarse_grain_blocks(Y_toy[:, 1], 2; agg = :mean)
         @test Ym == [1.5, 3.5]
+        v_miss = Union{Missing, Float64}[1.0, 2.0, missing, 4.0]
+        @test isequal(coarse_grain_blocks(v_miss, 2; agg = :sum), [3.0, NaN])
+        @test_throws ArgumentError coarse_grain_blocks(Y_toy, 0)
 
         # Zero-inflated coupled series: coarse-graining reduces zero-fraction
         rng = MersenneTwister(404)
@@ -100,6 +108,7 @@
         p_uniq = arimoto_pid_order2(x1, x2, y_copy; h = 1, encoder = PreEncoded())
         @test p_uniq.unique1 > 0.95
         @test p_uniq.redundancy < 0.02 && p_uniq.unique2 < 0.02
+        @test_throws ArgumentError arimoto_pid_order2(x1, x2, y_copy; q = 1.0, encoder = PreEncoded())
     end
 
     @testset "5. Exact Influence Function, Generalized Miller–Madow Bias, & Wilks Null" begin
@@ -133,6 +142,18 @@
             n_fp += (u0.pvalue_wilks <= 0.05)
         end
         @test n_fp <= 8 # binomial 99% upper bound for 60 reps at alpha=0.05 is ~8
+
+        # Constant source (0 testable degrees of freedom): Wilks p-value MUST be 1.0, never 0.0
+        u_const = arimoto_influence_uq(ones(Int, 2500), rand(MersenneTwister(607), 1:3, 2500);
+                                       q = 2.0, h = 1, encoder = PreEncoded())
+        @test isempty(u_const.wilks_eigenvalues)
+        @test u_const.pvalue_wilks == 1.0
+
+        # Exact pure-stdlib Student-t quantiles across small and moderate df
+        @test isapprox(RenyiTransferEntropy._t_quantile_pure(0.975, 1.0), 12.706204736432095; rtol = 1e-10)
+        @test isapprox(RenyiTransferEntropy._t_quantile_pure(0.975, 2.0), 4.302652729911275; rtol = 1e-10)
+        @test isapprox(RenyiTransferEntropy._t_quantile_pure(0.975, 10.0), 2.2281388519649385; rtol = 1e-10)
+        @test isapprox(RenyiTransferEntropy._t_quantile_pure(0.975, 30.0), 2.0422724563012373; rtol = 1e-10)
     end
 
     @testset "6. Phase-Split Exact Multi-Step BCT Bayes Factors" begin
@@ -210,5 +231,12 @@
             n_fa += (ev0.first_detection_idx !== nothing)
         end
         @test n_fa <= 6
+
+        # Composite-null boundary test: constant Y under H_0 MUST have log_e_values <= 0 everywhere
+        # (universal inference profile-MLE denominator prevents KT/KT composite-null > 1 violations)
+        ev_const = sequential_evalue_te([1, 2, 1, 2, 1, 2], [1, 1, 1, 1, 1, 1]; h = 1, encoder = PreEncoded())
+        @test all(<=(1e-12), ev_const.log_e_values)
+        @test ev_const.first_detection_idx === nothing
+        @test_throws ArgumentError sequential_evalue_te(x, y; alpha_level = 1.5, encoder = PreEncoded())
     end
 end
