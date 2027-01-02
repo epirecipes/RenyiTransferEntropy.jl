@@ -387,4 +387,5 @@ using RenyiTransferEntropy
     include("test_incomplete.jl")
     include("test_continuous.jl")
     include("test_discovery.jl")
+    include("test_pag_discovery.jl")
 end

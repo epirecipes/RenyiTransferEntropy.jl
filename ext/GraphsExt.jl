@@ -128,4 +128,121 @@ function RenyiTransferEntropy.causal_flow_graph(
     )
 end
 
+function RenyiTransferEntropy.causal_flow_graph(
+    res::PAGDiscoveryResult;
+    alpha::Real = res.alpha,
+    min_te::Real = -Inf,
+    include_possible::Bool = false,
+    include_contemporaneous::Bool = res.include_contemporaneous,
+)
+    M = length(res.names)
+    af = Float64(alpha)
+    (0.0 < af <= 1.0) || throw(ArgumentError("alpha must lie in (0, 1] (got $alpha)."))
+    if af > res.alpha + 1e-15
+        throw(ArgumentError("Cannot raise alpha ($af) above fitted res.alpha ($(res.alpha)) on a PAGDiscoveryResult; re-run discover_pag_network with a larger alpha."))
+    end
+    mt = Float64(min_te)
+
+    g = Graphs.SimpleDiGraph(M)
+    W = zeros(Float64, M, M)
+    best_lag = fill(-1, M, M)
+    p_adj = fill(NaN, M, M)
+    latent_pairs = Tuple{Int, Int}[]
+    possible_pairs = Tuple{Int, Int}[]
+    conflict_pairs = Tuple{Int, Int}[]
+
+    for i in 1:M, j in 1:M
+        i == j && continue
+        # Check directed definite causal (-->) or optionally possible causal (o->) across lags
+        best_w = -Inf
+        chosen = -1
+        chosen_p = NaN
+        for lag in 1:res.max_lag
+            ms = res.lag_src_mark[i, j, lag]
+            m_t = res.lag_tgt_mark[i, j, lag]
+            (ms === :none || m_t === :none) && continue
+            pa = res.pvalue_adj[i, j, lag]
+            w = res.te_debiased[i, j, lag]
+            (isfinite(pa) && pa <= af && !isnan(w) && w != -Inf && w > mt) || continue
+            ok = (ms === :tail && m_t === :arrow) || (include_possible && ms === :circle && m_t === :arrow)
+            if ok && (chosen < 0 || w > best_w)
+                chosen = lag; best_w = w; chosen_p = pa
+            end
+        end
+        if include_contemporaneous && res.include_contemporaneous
+            ms = res.contemp_mark[j, i]
+            m_t = res.contemp_mark[i, j]
+            pa = res.contemp_pvalue_adj[i, j]
+            w = res.contemp_te_debiased[i, j]
+            if ms !== :none && m_t !== :none && isfinite(pa) && pa <= af && !isnan(w) && w != -Inf && w > mt
+                ok = (ms === :tail && m_t === :arrow) || (include_possible && ms === :circle && m_t === :arrow)
+                if ok && (chosen < 0 || w > best_w)
+                    chosen = 0; best_w = w; chosen_p = pa
+                end
+            end
+        end
+        if chosen >= 0
+            Graphs.add_edge!(g, i, j)
+            W[i, j] = best_w
+            best_lag[i, j] = chosen
+            p_adj[i, j] = chosen_p
+        end
+    end
+
+    for i in 1:M, j in (i + 1):M
+        # Filter ALL categories (latent, possible, conflict) using the EXACT SAME (alpha, min_te,
+        # include_contemporaneous) eligibility criteria as directed edges, keeping categories independent!
+        is_lat = false
+        is_poss = false
+        is_conf = false
+
+        for lag in 1:res.max_lag
+            for (u, v) in ((i, j), (j, i))
+                ms = res.lag_src_mark[u, v, lag]; m_t = res.lag_tgt_mark[u, v, lag]
+                (ms === :none || m_t === :none) && continue
+                pa = res.pvalue_adj[u, v, lag]; w = res.te_debiased[u, v, lag]
+                (isfinite(pa) && pa <= af && RenyiTransferEntropy._valid_te(w) && w > mt) || continue
+                (ms === :arrow && m_t === :arrow) && (is_lat = true)
+                (ms === :circle && m_t === :arrow) && (is_poss = true)
+                (ms === :conflict || m_t === :conflict) && (is_conf = true)
+            end
+        end
+        if include_contemporaneous && res.include_contemporaneous
+            m_i = res.contemp_mark[j, i]; m_j = res.contemp_mark[i, j]
+            pa = res.contemp_pvalue_adj[i, j]; w = res.contemp_te_debiased[i, j]
+            if m_i !== :none && m_j !== :none && isfinite(pa) && pa <= af &&
+               RenyiTransferEntropy._valid_te(w) && w > mt
+                (m_i === :arrow && m_j === :arrow) && (is_lat = true)
+                ((m_i === :circle && m_j === :circle) ||
+                 (m_i === :circle && m_j === :arrow) ||
+                 (m_j === :circle && m_i === :arrow)) && (is_poss = true)
+                (m_i === :conflict || m_j === :conflict) && (is_conf = true)
+            end
+        end
+        is_lat && push!(latent_pairs, (i, j))
+        is_conf && push!(conflict_pairs, (i, j))
+        is_poss && push!(possible_pairs, (i, j))
+    end
+
+    out_s = [sum(Graphs.has_edge(g, i, j) ? W[i, j] : 0.0 for j in 1:M) for i in 1:M]
+    in_s  = [sum(Graphs.has_edge(g, i, j) ? W[i, j] : 0.0 for i in 1:M) for j in 1:M]
+    net_s = out_s .- in_s
+    hub_order = sortperm(net_s; by = v -> isnan(v) ? -Inf : v, rev = true)
+
+    return (
+        graph = g,
+        names = copy(res.names),
+        weights = W,
+        best_lag = best_lag,
+        pvalues_adj = p_adj,
+        latent_pairs = latent_pairs,
+        possible_pairs = possible_pairs,
+        conflict_pairs = conflict_pairs,
+        out_strength = out_s,
+        in_strength = in_s,
+        net_strength = net_s,
+        hub_order = hub_order,
+    )
+end
+
 end # module GraphsExt

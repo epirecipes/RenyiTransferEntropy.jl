@@ -281,6 +281,134 @@ function RenyiTransferEntropy.plot_causal_network(
     return fig
 end
 
+function RenyiTransferEntropy.plot_causal_network(
+    res::PAGDiscoveryResult;
+    show_lags::Bool = true,
+    include_contemporaneous::Bool = res.include_contemporaneous,
+    title::AbstractString = @sprintf("Arimoto–Rényi PAG (:%s, q=%.2g, L=%d)",
+                                     String(res.method), res.q, res.max_lag),
+    figsize::Tuple{Int, Int} = (700, 580),
+)
+    M = length(res.names)
+    angles = [pi / 2 - 2pi * (i - 1) / M for i in 1:M]
+    xs = cos.(angles)
+    ys = sin.(angles)
+
+    fig = Makie.Figure(size = figsize, figure_padding = 16)
+    ax = Makie.Axis(fig[1, 1]; title = title, aspect = Makie.DataAspect())
+    Makie.hidedecorations!(ax)
+    Makie.hidespines!(ax)
+    Makie.xlims!(ax, -1.52, 1.52)
+    Makie.ylims!(ax, -1.52, 1.52)
+
+    function _draw_pag_edge!(x1, y1, x2, y2, ms::Symbol, mt::Symbol, col, lw, ls, lbl_str)
+        dx = x2 - x1; dy = y2 - y1
+        dist = hypot(dx, dy)
+        dist <= 1e-9 && return
+        ux, uy = dx / dist, dy / dist
+        ax1 = x1 + 0.16 * ux; ay1 = y1 + 0.16 * uy
+        ax2 = x2 - 0.16 * ux; ay2 = y2 - 0.16 * uy
+        Makie.lines!(ax, [ax1, ax2], [ay1, ay2]; color = (col, 0.88), linewidth = lw, linestyle = ls)
+        # Endpoint markers (including explicit :xcross for :conflict endpoints!)
+        if mt === :arrow
+            Makie.scatter!(ax, [ax2], [ay2]; color = col, marker = :dtriangle,
+                           markersize = 10, rotation = atan(uy, ux) + pi / 2)
+        elseif mt === :circle
+            Makie.scatter!(ax, [ax2], [ay2]; color = :white, strokecolor = col,
+                           strokewidth = 1.8, marker = :circle, markersize = 8)
+        elseif mt === :conflict
+            Makie.scatter!(ax, [ax2], [ay2]; color = _OI_RED, marker = :xcross, markersize = 10)
+        end
+        if ms === :arrow
+            Makie.scatter!(ax, [ax1], [ay1]; color = col, marker = :dtriangle,
+                           markersize = 10, rotation = atan(-uy, -ux) + pi / 2)
+        elseif ms === :circle
+            Makie.scatter!(ax, [ax1], [ay1]; color = :white, strokecolor = col,
+                           strokewidth = 1.8, marker = :circle, markersize = 8)
+        elseif ms === :conflict
+            Makie.scatter!(ax, [ax1], [ay1]; color = _OI_RED, marker = :xcross, markersize = 10)
+        end
+        if show_lags && !isempty(lbl_str)
+            mx = 0.5 * (ax1 + ax2) - 0.08 * uy
+            my = 0.5 * (ay1 + ay2) + 0.08 * ux
+            Makie.text!(ax, mx, my; text = lbl_str, align = (:center, :center),
+                        fontsize = 9.5, color = col, font = :bold)
+        end
+    end
+
+    # Draw lagged PAG edges (i, lag) -> j
+    for i in 1:M, j in 1:M
+        i == j && continue
+        # Pick strongest significant lag (prioritizing definite --> over uncertain, preserving +Inf!)
+        chosen = -1; best_prio = -1; best_w = -Inf
+        for lag in 1:res.max_lag
+            ms = res.lag_src_mark[i, j, lag]; mt = res.lag_tgt_mark[i, j, lag]
+            (ms === :none || mt === :none) && continue
+            w = res.te_debiased[i, j, lag]
+            RenyiTransferEntropy._valid_te(w) || continue
+            prio = (ms === :tail && mt === :arrow) ? 2 : ((ms === :arrow && mt === :arrow) ? 1 : 0)
+            if chosen < 0 || prio > best_prio || (prio == best_prio && w > best_w)
+                chosen = lag; best_prio = prio; best_w = w
+            end
+        end
+        chosen < 0 && continue
+        ms = res.lag_src_mark[i, j, chosen]; mt = res.lag_tgt_mark[i, j, chosen]
+        has_rev = any(l -> res.lag_src_mark[j, i, l] !== :none, 1:res.max_lag)
+        dx = xs[j] - xs[i]; dy = ys[j] - ys[i]; d = hypot(dx, dy)
+        off = has_rev ? 0.055 : 0.0
+        px = -dy / d * off; py = dx / d * off
+        col = (ms === :arrow && mt === :arrow) ? _OI_PURPLE :
+              (ms === :tail && mt === :arrow) ? _OI_BLUE :
+              (ms === :conflict || mt === :conflict) ? _OI_RED : _OI_ORANGE
+        ls = (ms === :arrow && mt === :arrow) ? :dash : :solid
+        _draw_pag_edge!(xs[i] + px, ys[i] + py, xs[j] + px, ys[j] + py, ms, mt, col, 2.4, ls, "τ=$chosen")
+    end
+
+    # Draw contemporaneous lag-0 PAG edges
+    if include_contemporaneous && res.include_contemporaneous
+        for i in 1:M, j in (i + 1):M
+            m_i = res.contemp_mark[j, i]
+            m_j = res.contemp_mark[i, j]
+            (m_i === :none || m_j === :none) && continue
+            coinc = any(l -> res.lag_src_mark[i, j, l] !== :none || res.lag_src_mark[j, i, l] !== :none, 1:res.max_lag)
+            dx = xs[j] - xs[i]; dy = ys[j] - ys[i]; d = hypot(dx, dy)
+            off = coinc ? 0.075 : 0.0
+            px = -dy / d * off; py = dx / d * off
+            col = (m_i === :arrow && m_j === :arrow) ? _OI_PURPLE :
+                  ((m_i === :tail && m_j === :arrow) || (m_j === :tail && m_i === :arrow)) ? _OI_GREEN :
+                  (m_i === :conflict || m_j === :conflict) ? _OI_RED : _OI_ORANGE
+            ls = (m_i === :arrow && m_j === :arrow) || (m_i === :circle && m_j === :circle) ? :dash : :solid
+            _draw_pag_edge!(xs[i] + px, ys[i] + py, xs[j] + px, ys[j] + py, m_i, m_j, col, 2.5, ls, "τ=0")
+        end
+    end
+
+    # Nodes colored by net definite ancestral outflow (respecting include_contemporaneous!)
+    def_adj = falses(M, M)
+    for i in 1:M, j in 1:M
+        i == j && continue
+        has_lag_def = any(l -> res.lag_src_mark[i, j, l] === :tail && res.lag_tgt_mark[i, j, l] === :arrow, 1:res.max_lag)
+        has_c0_def = include_contemporaneous && res.include_contemporaneous &&
+                     res.contemp_mark[j, i] === :tail && res.contemp_mark[i, j] === :arrow
+        def_adj[i, j] = has_lag_def || has_c0_def
+    end
+    def_out = [count(def_adj[i, :]) - count(def_adj[:, i]) for i in 1:M]
+    cmax = max(maximum(abs, def_out), 1)
+    Makie.scatter!(ax, xs, ys; color = Float64.(def_out), colormap = :RdBu, colorrange = (-Float64(cmax), Float64(cmax)),
+                   markersize = 26, strokecolor = :black, strokewidth = 1.5)
+    for i in 1:M
+        Makie.text!(ax, 1.28 * xs[i], 1.28 * ys[i]; text = res.names[i],
+                    align = (:center, :center), fontsize = 12, font = :bold)
+    end
+    # Complete legend for PAG mark semantics
+    Makie.lines!(ax, [NaN], [NaN]; color = _OI_BLUE, linewidth = 2.4, label = "Lagged ancestral (-->)")
+    Makie.lines!(ax, [NaN], [NaN]; color = _OI_GREEN, linewidth = 2.4, label = "Lag-0 ancestral (-->)")
+    Makie.lines!(ax, [NaN], [NaN]; color = _OI_PURPLE, linewidth = 2.4, linestyle = :dash, label = "Bidirected / latent (<->)")
+    Makie.lines!(ax, [NaN], [NaN]; color = _OI_ORANGE, linewidth = 2.2, label = "Uncertain (o-> / o-o)")
+    Makie.lines!(ax, [NaN], [NaN]; color = _OI_RED, linewidth = 2.2, label = "Conflict (x)")
+    Makie.Legend(fig[1, 2], ax; framevisible = false)
+    return fig
+end
+
 function RenyiTransferEntropy.plot_mnar_breakdown(
     res::ManskiMissingnessResult;
     title::AbstractString = @sprintf("Manski–Arimoto MNAR Bounds (q=%.2g, h=%d)", res.q, res.h),

@@ -128,6 +128,24 @@ function RenyiTransferEntropy.discover_causal_network(
     return discover_causal_network(X; names = String.(cnames), kwargs...)
 end
 
+function RenyiTransferEntropy.discover_pag_network(
+    tbl;
+    cols::Union{Nothing, AbstractVector} = nothing,
+    kwargs...,
+)
+    Tables.istable(tbl) || throw(MethodError(discover_pag_network, (tbl,)))
+    tcols = Tables.columns(tbl)
+    cnames = if cols === nothing
+        [c for c in Tables.columnnames(tcols) if eltype(Tables.getcolumn(tcols, c)) <: Union{Missing, Real}]
+    else
+        Symbol.(cols)
+    end
+    length(cnames) >= 2 || throw(ArgumentError("Need at least 2 numeric columns in table (got $(length(cnames)))."))
+    vecs = [Float64[(v === missing ? NaN : Float64(v)) for v in Tables.getcolumn(tcols, c)] for c in cnames]
+    X = reduce(hcat, vecs)
+    return discover_pag_network(X; names = String.(cnames), kwargs...)
+end
+
 # -------------------------------------------------------------------------
 # Tables.jl output interface for PairwiseTEResult, MultivariatePointProcessResult, QHProfile
 # -------------------------------------------------------------------------
@@ -244,6 +262,65 @@ function Tables.rows(r::CausalDiscoveryResult)
             else
                 push!(out, (
                     source = r.names[i], target = r.names[j], lag = 0, edge_type = gij,
+                    te = r.contemp_te[i, j], te_debiased = r.contemp_te_debiased[i, j],
+                    pvalue = r.contemp_pvalue[i, j], pvalue_adj = pa, significant = sig,
+                ))
+            end
+        end
+    end
+    return out
+end
+
+Tables.istable(::Type{PAGDiscoveryResult}) = true
+Tables.rowaccess(::Type{PAGDiscoveryResult}) = true
+function Tables.rows(r::PAGDiscoveryResult)
+    M = length(r.names)
+    L = r.max_lag
+    out = NamedTuple{(:source, :target, :lag, :src_mark, :tgt_mark, :edge_symbol, :te, :te_debiased, :pvalue, :pvalue_adj, :significant),
+                     Tuple{String, String, Int, Symbol, Symbol, String, Float64, Float64, Float64, Float64, Bool}}[]
+    sizehint!(out, M * (M - 1) * L + (r.include_contemporaneous ? M * (M - 1) ÷ 2 : 0))
+    for i in 1:M, j in 1:M
+        i == j && continue
+        for lag in 1:L
+            ms = r.lag_src_mark[i, j, lag]
+            mt = r.lag_tgt_mark[i, j, lag]
+            pa = r.pvalue_adj[i, j, lag]
+            sig = ms !== :none && mt !== :none && isfinite(pa) && pa <= r.alpha
+            push!(out, (
+                source = r.names[i],
+                target = r.names[j],
+                lag = lag,
+                src_mark = ms,
+                tgt_mark = mt,
+                edge_symbol = pag_edge_string(ms, mt),
+                te = r.te[i, j, lag],
+                te_debiased = r.te_debiased[i, j, lag],
+                pvalue = r.pvalue[i, j, lag],
+                pvalue_adj = pa,
+                significant = sig,
+            ))
+        end
+    end
+    if r.include_contemporaneous
+        for i in 1:M, j in (i + 1):M
+            m_at_i = r.contemp_mark[j, i]
+            m_at_j = r.contemp_mark[i, j]
+            pa = r.contemp_pvalue_adj[i, j]
+            sig = m_at_i !== :none && m_at_j !== :none && isfinite(pa) && pa <= r.alpha
+            # Orient canonical row as source -> target when unambiguously directed i --> j or j --> i
+            if m_at_i === :arrow && m_at_j !== :arrow
+                push!(out, (
+                    source = r.names[j], target = r.names[i], lag = 0,
+                    src_mark = m_at_j, tgt_mark = m_at_i,
+                    edge_symbol = pag_edge_string(m_at_j, m_at_i),
+                    te = r.contemp_te[j, i], te_debiased = r.contemp_te_debiased[j, i],
+                    pvalue = r.contemp_pvalue[j, i], pvalue_adj = pa, significant = sig,
+                ))
+            else
+                push!(out, (
+                    source = r.names[i], target = r.names[j], lag = 0,
+                    src_mark = m_at_i, tgt_mark = m_at_j,
+                    edge_symbol = pag_edge_string(m_at_i, m_at_j),
                     te = r.contemp_te[i, j], te_debiased = r.contemp_te_debiased[i, j],
                     pvalue = r.contemp_pvalue[i, j], pvalue_adj = pa, significant = sig,
                 ))
