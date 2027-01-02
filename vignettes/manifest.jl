@@ -232,6 +232,14 @@ const VIGNETTE_PARTS = [
                 "`discover_pag_network`, `PAGDiscoveryResult`, `simulate_latent_var_network`, `pag_graph_metrics`, `pag_edge_string`, `causal_flow_graph`, `plot_causal_network`, `TablesExt`, `GraphsExt`, `MakieExt`",
                 "12, 18, 20, 21",
             ),
+            VignetteEntry(
+                23,
+                "23_pag_visibility_and_effect_bounds",
+                "PAG Edge Visibility, Generalized Adjustment Sets & Interventional Effect Bounds",
+                "Exact Zhang (2008) stationary edge visibility (`pag_visible_edges`), Perković et al. (2018) Generalized Adjustment Criterion with infinite-past boundary closure (`pag_adjustment_sets`), and equivalence-preserving complete-MAG LV-IDA interventional slope & adjusted Arimoto–Rényi TE bounds (`pag_effect_bounds`, `plot_pag_effect_bounds`) on simulated SVARs and Project Tycho Scarlet Fever corridors.",
+                "`pag_visible_edges`, `PAGVisibilityResult`, `PAGVisibleEdge`, `pag_adjustment_sets`, `PAGAdjustmentResult`, `pag_effect_bounds`, `PAGEffectBoundsResult`, `plot_pag_effect_bounds`, `causal_flow_graph(..., visible_only=true)`, `TablesExt`, `GraphsExt`, `MakieExt`",
+                "12, 18, 20, 22",
+            ),
         ],
     ),
 ]
@@ -253,7 +261,8 @@ const MATURITY_TABLE = """
 | Continuous-State & Continuous-Time Point-Process TE (`continuous_arimoto_te`, `point_process_te`, `multivariate_point_process_te`, `simulate_hawkes_pair`, `simulate_hawkes_network`) | 18–19 | Pure-stdlib bin-free Gaussian-copula & stratum-specific heteroscedastic Arimoto TE (continuous across \$q=1\$, univariate/multivariate `z`, partial-\$F\$ / Newey–West HAC Wald \$p\$-values), Mesner–Shalizi tie-safe \$k\$-NN KSG-1 (`:knn`) & continuous z-score LPS Jizba–Rényi (`:knn_jks`) with Runge local-neighborhood surrogates, and conditional/multivariate Spinney–Prokopenko–Lizier Hawkes event-stream TE via time-unit-invariant SQUAREM-EM |
 | Automated Multivariate Causal Discovery (`discover_causal_network`, `CausalDiscoveryResult`, `simulate_var_network`, `causal_graph_metrics`) | 20–21 | Pure-stdlib Arimoto–Rényi PCMCI / PCMCI+: order-independent `PC_1` parent pruning, MCI conditioning on target + shifted source parents, joint lagged–contemporaneous skeleton search, conservative collider & simultaneous-snapshot Meek R1–R3 orientation, joint/separate BH/BY/Holm multiplicity, heteroscedastic order-\$q\$ joint cross-stratum HAC, nonlinear KSG-1, and discrete Arimoto modes |
 | Latent-Confounder PAG Discovery (`discover_pag_network`, `PAGDiscoveryResult`, `simulate_latent_var_network`, `pag_graph_metrics`, `pag_edge_string`) | 22 | Pure-stdlib order-independent Arimoto–Rényi time-series SVAR-FCI without causal sufficiency (assuming no selection bias): unified `0:max_lag` PC-stable skeleton with canonical CI caching, exhaustive Possible-D-Sep (`use_pds = true`), Zhang (2008) R0–R4/R8–R10 orientation with certified non-collider & conflict-quarantine guards, exact column-permutation equivariance across `:gaussian_copula`, `:knn`, and `:discrete`, and `TablesExt`/`GraphsExt`/`MakieExt` integration |
-| Optional Weak-Dependency Extensions (`AssociationsExt`, `TablesExt`, `GraphsExt`, `MakieExt`) | 5, 19–22 | Zero-cost Julia 1.9+ extensions (`ext/`): `associations_renyi_te`, `Tables.jl` table inputs/outputs, `Graphs.SimpleDiGraph` `causal_flow_graph`, and Okabe–Ito `Makie` recipes (`plot_q_spectrum`, `plot_qh_heatmap`, `plot_causal_network`, `plot_mnar_breakdown`, `plot_point_process_intensity`) |
+| PAG Edge Visibility, GAC & Interventional Effect Bounds (`pag_visible_edges`, `pag_adjustment_sets`, `pag_effect_bounds`, `plot_pag_effect_bounds`) | 23 | Pure-stdlib Zhang (2008) stationary edge visibility over `[-max_lag, 2*max_lag]`, Perković et al. (2018) GAC with \$O(V+E)\$ reachability, exact simple-path definite-status blocking, and infinite-past boundary closure, plus SVD–FWL OLS with collinearity detection, gap-aware Newey–West HAC SEs, bias-corrected \$q \\to 1\$-continuous Arimoto–Rényi TE, and equivalence-preserving complete-MAG LV-IDA enumeration |
+| Optional Weak-Dependency Extensions (`AssociationsExt`, `TablesExt`, `GraphsExt`, `MakieExt`) | 5, 19–23 | Zero-cost Julia 1.9+ extensions (`ext/`): `associations_renyi_te`, `Tables.jl` table inputs/outputs, `Graphs.SimpleDiGraph` `causal_flow_graph` (with `visible_only`), and Okabe–Ito `Makie` recipes (`plot_q_spectrum`, `plot_qh_heatmap`, `plot_causal_network`, `plot_mnar_breakdown`, `plot_point_process_intensity`, `plot_pag_effect_bounds`) |
 
 ## Which Estimator or Conditioning Strategy Should I Use?
 
@@ -264,7 +273,7 @@ const MATURITY_TABLE = """
 - **Metapopulation with dominant pacemaker hubs (e.g., UK measles megacities):** Condition on **annual calendar phase** (`dayofyear`-based phase / deseasonalized `gcopula_conditional_te`) paired with a population-noise negative control to evaluate the hub hierarchy, and reserve `dewaved_renyi_te` on the aggregate sum for inspecting residual local corridors (Vignette 6).
 - **Operational forecasting under target reporting lags (\$\\delta_Y > 0\$):** `screen_predictors(..., target_lag=δY)` + `mack_chain_ladder` / `regularized_chain_ladder` + `throughput_adjust` nowcasting + strictly nested regularized `fit_ridge` (Vignettes 4–6).
 - **Effect-size uncertainty, variable Markov memory, and signed directionality:** `te_uncertainty` / `gcopula_te_uncertainty` / `pairwise_te_uncertainty`, surrogate-free `bct_te_uncertainty`, exact zero-under-CI `arimoto_te`, `threshold_profile`, and `directional_te` (Vignettes 13–15).
-- **Automated multivariate network discovery with or without unobserved confounders:** `discover_causal_network` (PCMCI+) when major shared drivers are observed on large panels (Vignettes 20–21), and `discover_pag_network` (SVAR-FCI Partial Ancestral Graphs) when unobserved common causes (unmeasured weather, missing hub cities, reporting shocks) or contemporaneous `:conflict` edges are present (Vignette 22).
+- **Automated multivariate network discovery & interventional effect bounds:** `discover_causal_network` (PCMCI+) when major shared drivers are observed on large panels (Vignettes 20–21), `discover_pag_network` (SVAR-FCI Partial Ancestral Graphs) when unobserved common causes or contemporaneous `:conflict` edges are present (Vignette 22), and `pag_visible_edges` / `pag_adjustment_sets` / `pag_effect_bounds` to certify unconfounded edges, compute infinite-past-closed GAC adjustment sets, and estimate interventional slopes and LV-IDA bounds (Vignette 23).
 """
 
 function validate_manifest(vignettes_dir::AbstractString)

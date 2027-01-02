@@ -8,14 +8,17 @@
     causal_flow_graph(res::CausalDiscoveryResult; alpha=res.alpha, min_te=-Inf,
                       include_contemporaneous=res.include_contemporaneous)
     causal_flow_graph(res::PAGDiscoveryResult; alpha=res.alpha, min_te=-Inf,
-                      include_possible=false, include_contemporaneous=res.include_contemporaneous)
+                      include_possible=false, visible_only=false,
+                      include_contemporaneous=res.include_contemporaneous)
 
 Construct a directed weighted `Graphs.SimpleDiGraph` from a `PairwiseTEResult`,
 `MultivariatePointProcessResult`, `CausalDiscoveryResult`, `PAGDiscoveryResult`, or
 `(te_matrix, p_matrix)` pair. For `PAGDiscoveryResult`, directed edges include definite
-causal (`-->`) links (plus uncertain `o->` links when `include_possible=true`), while
-definite latent-confounded (`<->`), uncertain (`o-o`/`o->`), and `:conflict` pairs are
-returned separately. Requires loading `Graphs.jl` (`using Graphs`) to activate `GraphsExt`.
+causal (`-->`) links (plus uncertain `o->` links when `include_possible=true`; or only
+Zhang-visible definite directed links when `visible_only=true`, which requires
+`include_possible=false` and `alpha == res.alpha`), while definite latent-confounded
+(`<->`), uncertain (`o-o`/`o->`), and `:conflict` pairs are returned separately. Requires
+loading `Graphs.jl` (`using Graphs`) to activate `GraphsExt`.
 """
 function causal_flow_graph end
 
@@ -65,3 +68,16 @@ Plot source and target event rasters alongside fitted full `λ_{Y|Y,X}(t)` and r
 `λ_{Y|Y}(t)` Hawkes conditional intensity trajectories. Requires loading a Makie backend.
 """
 function plot_point_process_intensity end
+
+"""
+    plot_pag_effect_bounds(results::AbstractVector{PAGEffectBoundsResult}; metric=:beta, kwargs...)
+    plot_pag_effect_bounds(res::PAGEffectBoundsResult; metric=:beta, kwargs...)
+
+Plot interventional effect bounds (`metric=:beta`, linear total causal slope with HAC 95%
+CIs for point-identified effects and `[lower, upper]` LV-IDA intervals for partially
+identified effects) or adjustment-set Arimoto–Rényi transfer entropy bounds (`metric=:te`)
+across one or more `PAGEffectBoundsResult` objects, visually distinguishing
+`:identifiably_zero`, `:point_identified`, `:partially_identified`, and
+`:unidentified_latent` pairs. Requires loading a Makie backend.
+"""
+function plot_pag_effect_bounds end

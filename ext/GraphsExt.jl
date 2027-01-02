@@ -133,6 +133,7 @@ function RenyiTransferEntropy.causal_flow_graph(
     alpha::Real = res.alpha,
     min_te::Real = -Inf,
     include_possible::Bool = false,
+    visible_only::Bool = false,
     include_contemporaneous::Bool = res.include_contemporaneous,
 )
     M = length(res.names)
@@ -141,7 +142,14 @@ function RenyiTransferEntropy.causal_flow_graph(
     if af > res.alpha + 1e-15
         throw(ArgumentError("Cannot raise alpha ($af) above fitted res.alpha ($(res.alpha)) on a PAGDiscoveryResult; re-run discover_pag_network with a larger alpha."))
     end
+    if visible_only && include_possible
+        throw(ArgumentError("visible_only=true cannot be combined with include_possible=true (only definite directed edges can be Zhang-visible)."))
+    end
+    if visible_only && af < res.alpha - 1e-15
+        throw(ArgumentError("visible_only=true requires alpha == res.alpha ($(res.alpha)); Zhang edge visibility depends on the full PAG skeleton at the fitted alpha."))
+    end
     mt = Float64(min_te)
+    vis = visible_only ? pag_visible_edges(res) : nothing
 
     g = Graphs.SimpleDiGraph(M)
     W = zeros(Float64, M, M)
@@ -164,7 +172,8 @@ function RenyiTransferEntropy.causal_flow_graph(
             pa = res.pvalue_adj[i, j, lag]
             w = res.te_debiased[i, j, lag]
             (isfinite(pa) && pa <= af && !isnan(w) && w != -Inf && w > mt) || continue
-            ok = (ms === :tail && m_t === :arrow) || (include_possible && ms === :circle && m_t === :arrow)
+            ok = (ms === :tail && m_t === :arrow && (!visible_only || vis.visible_lagged[i, j, lag])) ||
+                 (!visible_only && include_possible && ms === :circle && m_t === :arrow)
             if ok && (chosen < 0 || w > best_w)
                 chosen = lag; best_w = w; chosen_p = pa
             end
@@ -175,7 +184,8 @@ function RenyiTransferEntropy.causal_flow_graph(
             pa = res.contemp_pvalue_adj[i, j]
             w = res.contemp_te_debiased[i, j]
             if ms !== :none && m_t !== :none && isfinite(pa) && pa <= af && !isnan(w) && w != -Inf && w > mt
-                ok = (ms === :tail && m_t === :arrow) || (include_possible && ms === :circle && m_t === :arrow)
+                ok = (ms === :tail && m_t === :arrow && (!visible_only || vis.visible_contemp[i, j])) ||
+                     (!visible_only && include_possible && ms === :circle && m_t === :arrow)
                 if ok && (chosen < 0 || w > best_w)
                     chosen = 0; best_w = w; chosen_p = pa
                 end

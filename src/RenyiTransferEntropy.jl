@@ -18,6 +18,7 @@ export ArimotoInfluenceResult, PhaseSplitBCTResult, DirichletArimotoResult, Conf
 export IPWArimotoResult, RubinMIArimotoResult, ManskiMissingnessResult, OverlapShrinkageResult, ClockWindowTEResult, BridgeNonOverlapResult
 export ContinuousTEResult, PointProcessTEResult, MultivariatePointProcessResult
 export CausalDiscoveryResult, PAGDiscoveryResult
+export PAGVisibleEdge, PAGVisibilityResult, PAGAdjustmentResult, PAGEffectBoundsResult
 
 export encode, fit_edges, apply_edges
 export renyi_entropy, weighted_renyi_entropy, raw_renyi_te, raw_conditional_renyi_te
@@ -30,8 +31,9 @@ export ipw_arimoto_te, rubin_mi_arimoto_te, manski_missingness_bounds, exact_mna
 export continuous_arimoto_te, point_process_te, multivariate_point_process_te, simulate_hawkes_pair, simulate_hawkes_network
 export discover_causal_network, simulate_var_network, causal_graph_metrics
 export discover_pag_network, simulate_latent_var_network, pag_graph_metrics, pag_edge_string
+export pag_visible_edges, pag_adjustment_sets, pag_effect_bounds
 export causal_flow_graph
-export plot_q_spectrum, plot_qh_heatmap, plot_causal_network, plot_mnar_breakdown, plot_point_process_intensity
+export plot_q_spectrum, plot_qh_heatmap, plot_causal_network, plot_mnar_breakdown, plot_point_process_intensity, plot_pag_effect_bounds
 export exceedance_te, threshold_profile, stepdown_maxt
 export mid_pit, hac_wald_stat, directional_te
 export score_spherical, score_brier_pmf, arimoto_spherical_bridge
@@ -64,6 +66,7 @@ include("incomplete.jl")
 include("continuous.jl")
 include("discovery.jl")
 include("pag_discovery.jl")
+include("pag_effects.jl")
 include("scanning.jl")
 include("forecasting.jl")
 include("nowcasting.jl")

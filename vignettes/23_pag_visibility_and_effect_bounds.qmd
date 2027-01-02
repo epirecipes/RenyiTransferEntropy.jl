@@ -1,0 +1,265 @@
+---
+title: "23. PAG Edge Visibility, Generalized Adjustment Sets & Interventional Effect Bounds"
+subtitle: "From Partial Ancestral Graphs to Certified Unconfounded Effects via Zhang (2008) Visibility, Perković (2018) GAC with Infinite-Past Closure, and Equivalence-Preserving LV-IDA"
+format:
+  html:
+    toc: true
+    code-fold: false
+    embed-resources: true
+    theme: cosmo
+    html-math-method: katex
+engine: julia
+julia:
+  exeflags: ["--project=@."]
+---
+
+## Overview
+
+In [Vignette 22](22_latent_confounder_pag_discovery.qmd), `discover_pag_network` recovered **Partial Ancestral Graphs (PAGs)** under latent confounding. However, discovering a definite directed edge $X \longrightarrow Y$ in a PAG does **not** automatically guarantee that the causal effect of $X$ on $Y$ is unconfounded: in a maximal ancestral graph (MAG), a directed edge $X \longrightarrow Y$ still permits an unobserved common cause $X \leftarrow L \rightarrow Y$ alongside the direct link unless the edge is **visible**.
+
+This vignette introduces the three-stage causal identification and effect-bounding workflow built directly on `PAGDiscoveryResult`:
+
+1. **Edge Visibility (`pag_visible_edges`):** Exact Zhang (2008, *JMLR* 9, Definition 8 & Lemma 9) certification across the infinite stationary repeating PAG neighborhood `[-max_lag, 2*max_lag]`, separating **visible** (certified unconfounded) from **invisible** definite directed edges with auditable witness paths (`:direct_arrowhead` or `:collider_path`).
+2. **Generalized Adjustment Criterion (`pag_adjustment_sets`):** Exact Perković, Textor, Kalisch & Maathuis (2018, *JMLR* 18, Theorem 14 & Corollary 4.21) back-door identification using $O(V+E)$ causal reachability, exact simple-path definite-status noncausal blocking, and **explicit infinite-past boundary closure** (separating edge-lag support `max_lag` from the unrolled stationary history horizon `H` so older-than-window confounders never produce false point-identification certificates).
+3. **Interventional Effect Bounds & Adjusted Arimoto–Rényi TE (`pag_effect_bounds`):** SVD–FWL OLS total causal slopes with explicit treatment collinearity checks, original-timestamp gap-aware Newey–West Bartlett HAC standard errors, bias-corrected `q -> 1`-continuous GAC-adjusted conditional Arimoto–Rényi TE, and equivalence-preserving complete-MAG enumeration (Malinsky & Spirtes 2017; Ali, Richardson & Spirtes 2009), cleanly separating:
+
+| Status | Meaning | `bounded` |
+|---|---|---|
+| `:identifiably_zero` | No potentially directed path from treatment to outcome; exact structural total effect is $0$ (no regression adjustment certificate needed). | `true` (`0.0`) |
+| `:point_identified` | PAG is amenable, infinite-past boundary-certified, and numerically estimable via Perković `Adjust(X, Y, G)`. | `true` (`β̂ ± 1.96 SE`) |
+| `:partially_identified` | Complete equivalence-preserving MAG enumeration yields finite identified effects across every compatible MAG. | `true` (`[β_lo, β_hi]`) |
+| `:unidentified_latent` | At least one Markov-equivalent MAG has an invisible/unblockable causal path; `identified_betas` still summarizes the identifiable MAGs. | `false` (`(-Inf, Inf)`) |
+| `:boundary_unresolved` | An open noncausal path can escape past the unrolled horizon `H` (auto-extended up to `max_horizon`). | `false` |
+| `:enumeration_incomplete` / `:estimation_failed` / `:untested` / `:conflicted` | Explicit computational, numerical, missing-test, or rule-conflict guardrails (never disguised as certified bounds). | `false` |
+
+```{julia}
+using Dates, LinearAlgebra, Printf, Random, Statistics
+using Tables, Graphs, CairoMakie
+using RenyiTransferEntropy
+```
+
+## 1. Zhang (2008) Edge Visibility & Stationary Witnesses
+
+A definite directed edge $X \longrightarrow Y$ in a PAG (without selection bias) is **visible** if and only if there exists a vertex $Z \notin \mathrm{adj}(Y)$ such that either:
+
+- **Case 1 (`:direct_arrowhead`):** $Z *\!\!\longrightarrow X$, or
+- **Case 2 (`:collider_path`):** There is a collider path $Z *\!\!\longrightarrow V_1 \longleftrightarrow \dots \longleftrightarrow V_k \longleftrightarrow X$ where every interior vertex $V_m$ is a definite parent of $Y$.
+
+In a stationary time-series PAG with edge-lag support $L = \texttt{max\_lag}$, a valid witness for a lagged edge $X_{t-\tau} \longrightarrow Y_t$ can lie further in the past (up to $t - 2L$) or even in the future via a bidirected edge (down to $t + L$). `pag_visible_edges` searches the exact sufficient neighborhood $[-L, 2L]$ and returns every definite directed edge with its auditable witness.
+
+```{julia}
+# Build a faithful 5-node SVAR with an instrumental witness W(t-1) -> X(t)
+# and an observed contemporaneous confounder C(t) -> {X(t), Y(t)}:
+#   True total causal effect of X(t) on Y(t) is β = +0.70, while C induces negative bias.
+names5 = ["W", "Zc", "C", "X", "Y"]
+A1 = zeros(5, 5); A0 = zeros(5, 5)
+for i in 1:5; A1[i, i] = 0.30; end
+A1[4, 1] = 0.75   # W(t-1) -> X(t) (visibility witness, non-adjacent to Y(t))
+A1[3, 2] = 0.75   # Zc(t-1) -> C(t) (orients C -> X and C -> Y)
+A0[4, 3] = 0.75   # C(t) -> X(t)
+A0[5, 3] = -0.80  # C(t) -> Y(t)
+A0[5, 4] = 0.70   # X(t) -> Y(t) (TRUE β = +0.70)
+
+X_sim = simulate_var_network([A1], 1800; A0 = A0, sigma = 0.55, rng = MersenneTwister(901))
+pag5 = discover_pag_network(X_sim; names = names5, max_lag = 1, alpha = 0.01,
+                            pc_alpha = 0.05, adjust = :bh)
+
+vis5 = pag_visible_edges(pag5)
+println(vis5)
+println("\nTables.rows(vis5) cross-node definite edges:")
+for row in Tables.rows(vis5)
+    row.source == row.target && continue
+    @printf("  %-3s(t-%d) --> %-3s(t) | visible=%-5s | %-16s | witness=[%s]\n",
+            row.source, row.lag, row.target, string(row.visible),
+            String(row.witness_type), row.witness)
+end
+```
+
+## 2. Perković GAC Debiasing vs. Naive Regression & Infinite-Past Closure
+
+Now we ask `pag_adjustment_sets` and `pag_effect_bounds` for the total causal effect of `X(t)` on `Y(t)`. Because `X(t) --> Y(t)` is certified visible via `W(t-1)`, the PAG is **amenable**, and Perković's canonical adjustment set `Adjust(X, Y, G)` automatically includes the confounder `C(t)` while excluding descendants of mediators and certifying infinite-past boundary closure:
+
+```{julia}
+adj_xy = pag_adjustment_sets(pag5, "X", "Y")
+println(adj_xy)
+
+eff_xy = pag_effect_bounds(pag5, X_sim, "X", "Y")
+eff_xy_q2 = pag_effect_bounds(pag5, X_sim, "X", "Y"; q = 2.0, heteroscedastic_strata = 3)
+eff_yx = pag_effect_bounds(pag5, X_sim, "Y", "X")
+
+β_naive = cov(X_sim[:, 4], X_sim[:, 5]) / var(X_sim[:, 4])
+@printf("Naive OLS slope (Y ~ X)                : %+.4f (severely confounded!)\n", β_naive)
+@printf("GAC point-identified slope (q = 1.0)   : %+.4f ± %.4f (95%% CI [%+.4f, %+.4f])\n",
+        eff_xy.beta_hat, eff_xy.se_hac, eff_xy.ci_lower, eff_xy.ci_upper)
+@printf("GAC-adjusted Arimoto–Rényi TE (q = 1)  : %.4f bits (H=%d, n_eff=%d)\n",
+        eff_xy.te_bounds[1], eff_xy.horizon, eff_xy.n_eff)
+@printf("GAC-adjusted Arimoto–Rényi TE (q = 2)  : %.4f bits (heteroscedastic strata=3)\n",
+        eff_xy_q2.te_bounds[1])
+@printf("Reverse direction Y(t) -> X(t)         : %s (β = %.1f)\n",
+        String(eff_yx.status), eff_yx.beta_hat)
+```
+
+### Guarding Against Older-Than-Window Confounding (`horizon` vs. `max_lag`)
+
+A subtle failure mode in finite-window time-series causal graphs occurs when all edges have lag $\le L = 1$, yet a back-door confounder acts **one step earlier than the treatment**:
+
+$$C_{t-2} \longrightarrow X_{t-1} \longrightarrow M_{t-1} \longrightarrow Y_t, \qquad C_{t-2} \longrightarrow M_{t-1}, \qquad W_{t-1} \longrightarrow X_{t-1}.$$
+
+If identification is restricted to the discovery window `0:1` (`horizon = 1`), $C_{t-2}$ is invisible, and naive adjustment on $\{W_{t-1}\}$ yields a badly biased slope ($\approx 1.50$ vs. true $\beta = 1.00$). `pag_adjustment_sets` and `pag_effect_bounds` separate edge-lag support $L$ from the unrolled stationary horizon $H$:
+- At `horizon = 1`, the virtual past-portal check catches the open path escaping beyond lag $1$ and refuses certification (`:boundary_unresolved`);
+- At the default auto-horizon (`H = src_lag + max_lag = 2`), $C_{t-2}$ enters `Adjust(X, Y, G)`, closes off the past boundary (`boundary_certified = true`), and recovers the unbiased slope $\hat{\beta} \approx 1.00$.
+
+```{julia}
+rng_b = MersenneTwister(2027)
+N_b = 4000
+W_b = randn(rng_b, N_b); C_b = randn(rng_b, N_b)
+X_b = zeros(N_b); M_b = zeros(N_b); Y_b = zeros(N_b)
+for s in 2:N_b
+    X_b[s] = W_b[s] + C_b[s - 1] + randn(rng_b)
+    M_b[s] = X_b[s] + C_b[s - 1] + randn(rng_b)
+    Y_b[s] = M_b[s - 1] + randn(rng_b)
+end
+mat_b = hcat(W_b, C_b, X_b, M_b, Y_b)
+pag_b = discover_pag_network(mat_b; names = ["W", "C", "X", "M", "Y"], max_lag = 1,
+                             alpha = 0.01, pc_alpha = 0.05, adjust = :bh)
+
+eff_h1   = pag_effect_bounds(pag_b, mat_b, "X", "Y"; src_lag = 1, horizon = 1)
+eff_auto = pag_effect_bounds(pag_b, mat_b, "X", "Y"; src_lag = 1)
+
+@printf("Truncated horizon=1 : status = :%-20s (bounded=%s, boundary_certified=%s)\n",
+        String(eff_h1.status), string(eff_h1.bounded), string(eff_h1.boundary_certified))
+@printf("Auto horizon H=%d    : status = :%-20s β̂ = %.4f ± %.4f (true = 1.0000, boundary_certified=%s)\n",
+        eff_auto.horizon, String(eff_auto.status), eff_auto.beta_hat, eff_auto.se_hac,
+        string(eff_auto.boundary_certified))
+```
+
+## 3. Equivalence-Preserving Complete-MAG LV-IDA & Latent `<->` Pairs
+
+When a PAG is **not amenable** for $(X, Y)$ (for example, an unoriented circle edge $Z \circ\text{---}\circ X \circ\text{---}\circ Y$), `pag_effect_bounds` enumerates **complete, ancestral, maximal, Markov-equivalent stationary MAGs** in the equivalence class (checking directed cycles, almost-directed cycles, maximality / no inducing paths, no new unshielded colliders, and discriminating-path equivalence).
+
+- On $Z \circ\text{---}\circ X \circ\text{---}\circ Y$, there are **exactly 5** Markov-equivalent MAGs: two where $X \longrightarrow Y$ is visible via $Z$ ($\hat{\beta} \approx 0.70$), two where $X$ has zero effect on $Y$ ($\beta = 0.0$), and one ($Z \longleftarrow X \longrightarrow Y$) where $X \longrightarrow Y$ is **invisible** (potentially confounded by an unobserved common cause). Because one compatible MAG is unidentified, `pag_effect_bounds` honestly reports `:unidentified_latent` (`bounded = false`) while exposing all four `identified_betas`.
+- By contrast, on a latent-confounded pair `A <-> B` discovered via `simulate_latent_var_network`, there is no potentially directed path from `A` to `B`, so `pag_effect_bounds` certifies `:identifiably_zero` ($\beta = 0.0$) despite strong observational correlation!
+
+```{julia}
+# A. Latent-confounded pair A <-> B -> :identifiably_zero despite strong correlation
+A1_l = zeros(5, 5); for i in 1:4; A1_l[i, i] = 0.40; end
+A1_l[3, 1] = 0.65; A1_l[4, 2] = 0.65
+A0_l = zeros(5, 5); A0_l[3, 5] = 0.90; A0_l[4, 5] = 0.90
+sim_l = simulate_latent_var_network([A1_l], 1400, [5]; A0 = A0_l, sigma = 0.55,
+                                    rng = MersenneTwister(902))
+pag_l = discover_pag_network(sim_l.X_obs; names = ["X", "Y", "A", "B"], max_lag = 1,
+                             alpha = 0.01, pc_alpha = 0.05, adjust = :bh)
+eff_lat_zero = pag_effect_bounds(pag_l, sim_l.X_obs, "A", "B")
+@printf("Latent A <-> B: naive OLS = %+.3f, PAG effect status = :%s (β = %.1f)\n",
+        cov(sim_l.X_obs[:, 3], sim_l.X_obs[:, 4]) / var(sim_l.X_obs[:, 3]),
+        String(eff_lat_zero.status), eff_lat_zero.beta_hat)
+
+# B. Complete PAG Z o-o X o-o Y (exact 5-MAG equivalence class!)
+rng_z = MersenneTwister(302)
+Z_v = randn(rng_z, 1200)
+X_v = 0.8 .* Z_v .+ randn(rng_z, 1200)
+Y_v = 0.7 .* X_v .+ randn(rng_z, 1200)
+pag_zxy = discover_pag_network(hcat(Z_v, X_v, Y_v); names = ["Z", "X", "Y"], max_lag = 1,
+                               alpha = 0.01, pc_alpha = 0.05, adjust = :bh,
+                               collider_rule = :standard)
+eff_zxy = pag_effect_bounds(pag_zxy, hcat(Z_v, X_v, Y_v), "X", "Y")
+println(eff_zxy)
+@printf("  Identified MAG βs (%d/%d): %s\n",
+        eff_zxy.n_identified_mags, eff_zxy.n_local_mags,
+        string(round.(eff_zxy.identified_betas; digits = 3)))
+```
+
+## 4. Real-World Case Study: Project Tycho 6-City Scarlet Fever Corridors
+
+We now apply the full visibility + GAC + LV-IDA pipeline to the bundled Project Tycho 6-city weekly Scarlet Fever log-incidence panel (1924–1945, conditioned on annual and semi-annual school-term harmonics `Sin52`, `Cos52`, `Sin26`, `Cos26` from [Vignette 22](22_latent_confounder_pag_discovery.qmd)).
+
+```{julia}
+include("tycho_helpers.jl")
+set_tycho_theme!()
+
+mp = load_tycho_multipathogen_panel()
+keep = findall(>=(Date(1924, 1, 1)), mp.dates)
+dates = mp.dates[keep]
+raw_cols = first.(sort(collect(mp.col_lookup); by = last))
+cities = [String(split(nm, '|')[1]) for nm in raw_cols]
+pathogens = [String(split(nm, '|')[2]) for nm in raw_cols]
+
+sub_cities = ["NEW YORK_NY", "BALTIMORE_MD", "WASHINGTON_DC", "PROVIDENCE_RI", "DETROIT_MI", "CLEVELAND_OH"]
+short = ["NYC", "BAL", "DC", "PVD", "DET", "CLE"]
+h_names = ["Sin52", "Cos52", "Sin26", "Cos26"]
+
+idx_sf = [findfirst(k -> cities[k] == c && pathogens[k] == "SCARLET FEVER", eachindex(raw_cols)) for c in sub_cities]
+X_sf = [isfinite(mp.Y[t, j]) ? log1p(max(0.0, mp.Y[t, j])) : NaN for t in keep, j in idx_sf]
+doy = [dayofyear(d) for d in dates]
+H_sf = hcat(sin.(2pi .* doy ./ 365.25), cos.(2pi .* doy ./ 365.25),
+            sin.(4pi .* doy ./ 365.25), cos.(4pi .* doy ./ 365.25))
+Xin_sf = hcat(X_sf, H_sf)
+nms_sf = vcat(short, h_names)
+
+pag_sf = discover_pag_network(Xin_sf; names = nms_sf, max_lag = 2, alpha = 0.05,
+                              pc_alpha = 0.05, adjust = :bh, max_conds_dim = 2)
+vis_sf = pag_visible_edges(pag_sf)
+println(vis_sf)
+
+# GraphsExt: extract ONLY Zhang-visible definite causal links
+g_vis = causal_flow_graph(pag_sf; visible_only = true)
+println("\nZhang-visible cross-city definite causal corridors:")
+for row in Tables.rows(vis_sf)
+    (row.source in short && row.target in short && row.source != row.target) || continue
+    @printf("  %-3s(t-%d) --> %-3s(t) | visible=%-5s | %-16s | witness=[%s]\n",
+            row.source, row.lag, row.target, string(row.visible),
+            String(row.witness_type), row.witness)
+end
+```
+
+Now let's compute `pag_effect_bounds` (via `TablesExt` on a named-column table!) across the four certified visible corridors plus the two latent-confounded corridors (`DET <-> CLE` and `NYC <-> DC`), comparing naive unadjusted slopes against GAC-adjusted slopes and visualizing both the linear total causal effects (`metric = :beta`) and GAC-adjusted Arimoto–Rényi transfer entropies (`metric = :te`) with `MakieExt`'s `plot_pag_effect_bounds`:
+
+```{julia}
+tbl_sf = NamedTuple{Tuple(Symbol.(nms_sf))}(Tuple(Xin_sf[:, j] for j in eachindex(nms_sf)))
+
+pairs_eval = [
+    ("NYC", "BAL"),
+    ("NYC", "DET"),
+    ("BAL", "DC"),
+    ("CLE", "BAL"),
+    ("DET", "CLE"), # latent <-> with no directed path -> :identifiably_zero
+    ("NYC", "DC"),  # NYC --> BAL --> DC + unblockable NYC <-> DC -> :unidentified_latent
+]
+
+effs_sf = [pag_effect_bounds(pag_sf, tbl_sf, s, t; max_local_mags = 128) for (s, t) in pairs_eval]
+
+println("Project Tycho 6-City Scarlet Fever — GAC & LV-IDA Effect Summary:")
+for ((s, t), e) in zip(pairs_eval, effs_sf)
+    si = findfirst(==(s), short); ti = findfirst(==(t), short)
+    ok = isfinite.(X_sf[:, si]) .& isfinite.(X_sf[:, ti])
+    b_naive = cov(X_sf[ok, si], X_sf[ok, ti]) / var(X_sf[ok, si])
+    r = only(Tables.rows(e))
+    @printf("  %-3s -> %-3s | %-20s | naive β=%+.3f | GAC β=%+.3f ± %.3f | TE=%.4f bits | n_eff=%d\n",
+            s, t, String(r.status), b_naive, r.beta_hat, r.se_hac,
+            isfinite(r.te_lower) ? r.te_lower : NaN, r.n_eff)
+end
+```
+
+```{julia}
+plot_pag_effect_bounds(effs_sf;
+    metric = :beta,
+    title = "Project Tycho Scarlet Fever: GAC Interventional Slopes vs. Latent-Confounded Corridors")
+```
+
+```{julia}
+plot_pag_effect_bounds(effs_sf;
+    metric = :te,
+    title = "Project Tycho Scarlet Fever: GAC-Adjusted Arimoto–Rényi TE (bits)")
+```
+
+Look at how cleanly the PAG visibility + GAC + LV-IDA framework distinguishes three qualitatively different epidemiological regimes in the same real surveillance dataset:
+
+1. **Certified Visible & Point-Identified Corridors (`NYC → BAL`, `NYC → DET`, `BAL → DC`, `CLE → BAL`):** All four edges have explicit Zhang visibility witnesses and infinite-past boundary-certified GAC adjustment sets (`H = 2`), yielding positive, statistically tight interventional slopes ($\hat{\beta} \in [0.30, 0.56]$) and adjusted Arimoto–Rényi TEs ($0.036\text{–}0.104$ bits) that are substantially smaller—and far cleaner—than confounded naive regressions.
+2. **Latent-Confounded Identifiably Zero (`DET ↔ CLE`):** Despite high raw observational co-movement across Lake Erie, SVAR-FCI isolates a definite `<->` bidirected edge with no directed path from `DET` to `CLE`, certifying zero interventional total effect (`:identifiably_zero`).
+3. **Unblockable Mixed Direct + Latent Path (`NYC → BAL → DC` + `NYC ↔ DC`):** Even though `NYC → BAL → DC` is an amenable directed path, the persistent latent corridor `NYC ↔ DC` creates an unblockable back-door path; rather than returning a biased regression slope, `pag_effect_bounds` transparently flags `:unidentified_latent`.
+
+## Summary
+
+- `pag_visible_edges(pag)` certifies Zhang (2008) edge visibility across the exact stationary neighborhood `[-max_lag, 2*max_lag]` with auditable witness paths and integrates with `GraphsExt` via `causal_flow_graph(pag; visible_only = true)` and `TablesExt` via `Tables.rows(vis)`.
+- `pag_adjustment_sets(pag, src, tgt; src_lag = 0)` computes exact Perković et al. (2018) GAC canonical and minimal adjustment sets using $O(V+E)$ causal reachability, exact simple-path definite-status blocking, and infinite-past boundary-closure certification (`horizon` / `boundary_certified`).
+- `pag_effect_bounds(pag, X, src, tgt)` pairs SVD–FWL OLS with collinearity detection, gap-aware Newey–West HAC standard errors, bias-corrected `q -> 1`-continuous Arimoto–Rényi TE, and equivalence-preserving complete-MAG LV-IDA enumeration, visualized directly with `plot_pag_effect_bounds`.

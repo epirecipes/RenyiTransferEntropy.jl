@@ -515,4 +515,130 @@ function RenyiTransferEntropy.plot_point_process_intensity(
     return fig
 end
 
+function _te_base_units(base::Float64)::String
+    abs(base - 2.0) < 1e-9 && return "bits"
+    abs(base - MathConstants.e) < 1e-9 && return "nats"
+    abs(base - 10.0) < 1e-9 && return "dits"
+    return "log_$(round(base; digits = 2)) units"
+end
+
+function RenyiTransferEntropy.plot_pag_effect_bounds(
+    results::AbstractVector{PAGEffectBoundsResult};
+    metric::Symbol = :beta,
+    title::AbstractString = metric === :te ? "PAG Adjusted Arimoto–Rényi TE Bounds" : "PAG Interventional Causal Effect Bounds (LV-IDA / GAC)",
+    figsize::Tuple{Int, Int} = (780, max(280, 95 + 48 * length(results))),
+)
+    isempty(results) && throw(ArgumentError("results must be non-empty."))
+    (metric === :beta || metric === :te) || throw(ArgumentError("metric must be :beta or :te (got :$metric)."))
+    base0 = results[1].base
+    std0 = results[1].standardize
+    if metric === :te && any(r -> abs(r.base - base0) > 1e-9, results)
+        throw(ArgumentError("Cannot combine PAGEffectBoundsResult objects with different logarithm bases in a single TE plot."))
+    end
+    if metric === :beta && any(r -> r.standardize != std0, results)
+        throw(ArgumentError("Cannot combine standardized and unstandardized PAGEffectBoundsResult objects in a single slope plot."))
+    end
+
+    n = length(results)
+    labels = ["$(r.source_name) → $(r.target_name)" for r in results]
+    ys = collect(Float64, n:-1:1)
+    unit_str = _te_base_units(base0)
+    beta_lbl = std0 ? "Standardized total causal slope β (HAC 95% CI / LV-IDA interval)" :
+                      "Total causal slope β (HAC 95% CI / LV-IDA interval)"
+
+    fig = Makie.Figure(size = figsize, figure_padding = 16)
+    ax = Makie.Axis(
+        fig[1, 1];
+        title = title,
+        xlabel = metric === :te ? "GAC-adjusted Arimoto–Rényi TE ($unit_str)" : beta_lbl,
+        yticks = (ys, labels),
+        topspinevisible = false,
+        rightspinevisible = false,
+    )
+    metric === :beta && Makie.vlines!(ax, [0.0]; color = :gray60, linestyle = :dot, linewidth = 1.3)
+
+    # Determine sensible x-range across finite estimates for annotating non-finite/unidentified pairs
+    finite_vals = Float64[]
+    for r in results
+        if metric === :beta
+            for v in (r.beta_bounds[1], r.beta_bounds[2], r.ci_lower, r.ci_upper, r.beta_hat)
+                isfinite(v) && push!(finite_vals, v)
+            end
+        else
+            for v in (r.te_bounds[1], r.te_bounds[2])
+                isfinite(v) && push!(finite_vals, v)
+            end
+        end
+    end
+    x_mid = isempty(finite_vals) ? 0.0 : 0.5 * (minimum(finite_vals) + maximum(finite_vals))
+
+    status_labels = Dict(
+        :unidentified_latent => "unidentified (latent)",
+        :boundary_unresolved => "boundary unresolved",
+        :enumeration_incomplete => "enumeration incomplete",
+        :estimation_failed => "estimation failed",
+        :incomplete_pag => "incomplete PAG (R4)",
+        :untested => "untested pairs",
+        :no_valid_mag => "no valid MAG",
+        :conflicted => "conflicted",
+        :search_incomplete => "search incomplete",
+    )
+
+    for (idx, r) in enumerate(results)
+        y = ys[idx]
+        if r.status === :identifiably_zero
+            Makie.scatter!(ax, [0.0], [y]; color = _OI_GRAY, marker = :diamond, markersize = 10)
+        elseif r.status === :point_identified
+            if metric === :beta
+                if isfinite(r.beta_hat)
+                    if isfinite(r.ci_lower) && isfinite(r.ci_upper)
+                        Makie.rangebars!(ax, [y], [r.ci_lower], [r.ci_upper];
+                                         direction = :x, color = _OI_BLUE, linewidth = 2.6, whiskerwidth = 8)
+                    end
+                    Makie.scatter!(ax, [r.beta_hat], [y]; color = _OI_BLUE, markersize = 11)
+                else
+                    Makie.scatter!(ax, [x_mid], [y]; color = _OI_PURPLE, marker = :xcross, markersize = 10)
+                    Makie.text!(ax, x_mid, y; text = "  non-finite estimate", align = (:left, :center),
+                                fontsize = 10.0, font = :italic, color = _OI_PURPLE)
+                end
+            else
+                if isfinite(r.te_bounds[1])
+                    Makie.scatter!(ax, [r.te_bounds[1]], [y]; color = _OI_BLUE, markersize = 11)
+                else
+                    lbl_nf = isinf(r.te_bounds[1]) ? "  +∞ (deterministic)" : "  non-finite TE"
+                    Makie.scatter!(ax, [x_mid], [y]; color = _OI_PURPLE, marker = :xcross, markersize = 10)
+                    Makie.text!(ax, x_mid, y; text = lbl_nf, align = (:left, :center),
+                                fontsize = 10.0, font = :italic, color = _OI_PURPLE)
+                end
+            end
+        elseif r.status === :partially_identified
+            lo, hi = metric === :beta ? r.beta_bounds : r.te_bounds
+            if isfinite(lo) && isfinite(hi)
+                Makie.rangebars!(ax, [y], [lo], [hi];
+                                 direction = :x, color = _OI_ORANGE, linewidth = 4.0, whiskerwidth = 10)
+                Makie.scatter!(ax, [lo, hi], [y, y]; color = _OI_ORANGE, markersize = 8)
+            else
+                Makie.scatter!(ax, [x_mid], [y]; color = _OI_PURPLE, marker = :xcross, markersize = 10)
+                Makie.text!(ax, x_mid, y; text = "  non-finite bounds", align = (:left, :center),
+                            fontsize = 10.0, font = :italic, color = _OI_PURPLE)
+            end
+        else
+            lbl_s = get(status_labels, r.status, String(r.status))
+            Makie.scatter!(ax, [x_mid], [y]; color = _OI_PURPLE, marker = :xcross, markersize = 9)
+            Makie.text!(ax, x_mid, y; text = "  " * lbl_s, align = (:left, :center),
+                        fontsize = 10.0, font = :italic, color = _OI_PURPLE)
+        end
+    end
+
+    Makie.scatter!(ax, [NaN], [NaN]; color = _OI_BLUE, markersize = 10, label = "Point-identified (GAC)")
+    Makie.lines!(ax, [NaN], [NaN]; color = _OI_ORANGE, linewidth = 3.5, label = "Partially identified (LV-IDA)")
+    Makie.scatter!(ax, [NaN], [NaN]; color = _OI_GRAY, marker = :diamond, markersize = 9, label = "Identifiably zero")
+    Makie.scatter!(ax, [NaN], [NaN]; color = _OI_PURPLE, marker = :xcross, markersize = 9, label = "Unidentified / failed")
+    Makie.Legend(fig[1, 2], ax; framevisible = false)
+    return fig
+end
+
+RenyiTransferEntropy.plot_pag_effect_bounds(r::PAGEffectBoundsResult; kwargs...) =
+    RenyiTransferEntropy.plot_pag_effect_bounds([r]; kwargs...)
+
 end # module MakieExt

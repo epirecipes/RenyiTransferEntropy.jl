@@ -131,6 +131,45 @@ struct PAGDiscoveryResult
     n_eff::Int
     n_tests::Int
     base::Float64
+    include_autolags::Bool
+    sepset0::Dict{Tuple{Int, Int}, Vector{Tuple{Int, Int}}}
+    sepset_lag::Dict{Tuple{Int, Int, Int}, Vector{Tuple{Int, Int}}}
+    has_sepsets::Bool
+end
+
+# Backward-compatible 37-argument constructor (for synthetic oracle fixtures)
+function PAGDiscoveryResult(
+    names::Vector{String},
+    te::Array{Float64, 3}, te_debiased::Array{Float64, 3},
+    pvalue::Array{Float64, 3}, pvalue_adj::Array{Float64, 3},
+    lag_src_mark::Array{Symbol, 3}, lag_tgt_mark::Array{Symbol, 3},
+    contemp_te::Matrix{Float64}, contemp_te_debiased::Matrix{Float64},
+    contemp_pvalue::Matrix{Float64}, contemp_pvalue_adj::Matrix{Float64},
+    contemp_mark::Matrix{Symbol},
+    summary_te::Matrix{Float64}, summary_pvalue::Matrix{Float64},
+    summary_pvalue_adj::Matrix{Float64}, best_lag::Matrix{Int},
+    definite_causal::BitMatrix, possible_causal::BitMatrix,
+    latent_confounded::BitMatrix, skeleton::BitMatrix,
+    autolag_te::Matrix{Float64}, autolag_pvalue::Matrix{Float64},
+    autolag_pvalue_adj::Matrix{Float64},
+    n_pds_pruned::Int, q::Float64, max_lag::Int, method::Symbol,
+    alpha::Float64, pc_alpha::Float64, adjust::Symbol, adjust_scope::Symbol,
+    collider_rule::Symbol, use_pds::Bool, include_contemporaneous::Bool,
+    n_eff::Int, n_tests::Int, base::Float64,
+)
+    return PAGDiscoveryResult(
+        names, te, te_debiased, pvalue, pvalue_adj, lag_src_mark, lag_tgt_mark,
+        contemp_te, contemp_te_debiased, contemp_pvalue, contemp_pvalue_adj, contemp_mark,
+        summary_te, summary_pvalue, summary_pvalue_adj, best_lag,
+        definite_causal, possible_causal, latent_confounded, skeleton,
+        autolag_te, autolag_pvalue, autolag_pvalue_adj,
+        n_pds_pruned, q, max_lag, method, alpha, pc_alpha, adjust, adjust_scope,
+        collider_rule, use_pds, include_contemporaneous, n_eff, n_tests, base,
+        true,
+        Dict{Tuple{Int, Int}, Vector{Tuple{Int, Int}}}(),
+        Dict{Tuple{Int, Int, Int}, Vector{Tuple{Int, Int}}}(),
+        false,
+    )
 end
 
 function Base.show(io::IO, r::PAGDiscoveryResult)
@@ -1508,8 +1547,10 @@ function discover_pag_network(
     lag_src_mark = core.lag_src_mark; lag_tgt_mark = core.lag_tgt_mark
     skel0 = core.skel0; skel_lag = core.skel_lag
 
-    # Autolag diagnostics (masked only if include_autolags = false; autolags still participate
-    # in skeleton search and orientation during Stages 1–4!)
+    # Autolag diagnostics (masked only if include_autolags = false; autolags ALWAYS
+    # participate in skeleton search and orientation during Stages 1–4, and their structural
+    # PAG endpoint marks & testability p-values are preserved so downstream visibility,
+    # GAC adjustment, and effect-bounding never mistake masked autolags for absent edges!).
     autolag_te = fill(NaN, M, max_lag)
     autolag_pval = fill(NaN, M, max_lag)
     autolag_pval_adj = fill(NaN, M, max_lag)
@@ -1522,8 +1563,6 @@ function discover_pag_network(
     else
         for i in 1:M, lag in 1:max_lag
             te_arr[i, i, lag] = NaN; te_deb_arr[i, i, lag] = NaN
-            pval_arr[i, i, lag] = NaN; pval_adj_arr[i, i, lag] = NaN
-            lag_src_mark[i, i, lag] = :none; lag_tgt_mark[i, i, lag] = :none
         end
     end
 
@@ -1618,6 +1657,7 @@ function discover_pag_network(
         core.n_pds_pruned,
         qf, max_lag, method, af, pcaf, adjust, adjust_scope, collider_rule,
         use_pds, include_contemporaneous, n_complete, core.n_tests, bf,
+        include_autolags, core.sepset0, core.sepset_lag, true,
     )
 end
 
